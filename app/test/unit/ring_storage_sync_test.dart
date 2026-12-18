@@ -30,10 +30,9 @@ class _RecordingListener implements IWalSyncListener {
 
 class _ProgressEvent {
   final double percentage;
-  final double? speedKBps;
   final SyncPhase? phase;
 
-  const _ProgressEvent(this.percentage, this.speedKBps, this.phase);
+  const _ProgressEvent(this.percentage, this.phase);
 }
 
 class _RecordingProgressListener implements IWalSyncProgressListener {
@@ -49,7 +48,7 @@ class _RecordingProgressListener implements IWalSyncProgressListener {
     int? uploadedBytes,
     int? totalBytesToUpload,
   }) {
-    events.add(_ProgressEvent(percentage, speedKBps, phase));
+    events.add(_ProgressEvent(percentage, phase));
   }
 }
 
@@ -164,7 +163,6 @@ class _FakeRingConnection implements DeviceConnection {
   _FakeRingConnection({
     required this.readSeq,
     required this.recordsBySeq,
-    this.rtcValid = true,
     this.bleChunkSize = 180,
     this.batchDriver,
     this.advanceHandler,
@@ -174,7 +172,6 @@ class _FakeRingConnection implements DeviceConnection {
   int readSeq;
   final int writeSeq;
   final Map<int, Uint8List> recordsBySeq;
-  final bool rtcValid;
   final int bleChunkSize;
   final _BatchDriver? batchDriver;
   final Future<bool> Function(int newReadSeq, int advanceCall)? advanceHandler;
@@ -204,7 +201,7 @@ class _FakeRingConnection implements DeviceConnection {
       usedBytes: unread * RingProtocol.recordSize,
       unreadPackets: unread,
       freeBytes: (100000 - unread) * RingProtocol.recordSize,
-      rtcValid: rtcValid ? 1 : 0,
+      rtcValid: 1,
     );
   }
 
@@ -297,10 +294,10 @@ final _device = BtDevice(id: 'omi-ring-1', name: 'Omi', type: DeviceType.omi, rs
 Map<int, Uint8List> _makeRecords({
   required int startSeq,
   required int count,
-  int baseTimestamp = 1700000000,
-  int framesPerRecord = 5,
+  required int framesPerRecord,
   int frameLength = 20,
 }) {
+  const baseTimestamp = 1700000000;
   final map = <int, Uint8List>{};
   for (int i = 0; i < count; i++) {
     final seq = startSeq + i;
@@ -312,13 +309,14 @@ Map<int, Uint8List> _makeRecords({
       frame[2] = f & 0xFF;
       return frame;
     });
-    map[seq] = _buildRingRecord(timestamp: baseTimestamp + (i ~/ 20), frames: frames);
+    map[seq] = _buildRingRecord(timestamp: baseTimestamp + i, frames: frames);
   }
   return map;
 }
 
-Wal _makeRingWal({required int unreadPackets, int framesPerRecord = 5}) {
+Wal _makeRingWal({required int unreadPackets}) {
   const fps = 100;
+  const framesPerRecord = 5;
   final totalFrames = unreadPackets * framesPerRecord;
   return Wal(
     timerStart: 1700000000,
@@ -443,10 +441,8 @@ void main() {
       }
 
       // Progress increases monotonically across batches without resetting to 0%.
-      final downloadPercentages = progress.events
-          .where((e) => e.phase == SyncPhase.downloadingFromDevice)
-          .map((e) => e.percentage)
-          .toList();
+      final downloadEvents = progress.events.where((e) => e.phase == SyncPhase.downloadingFromDevice);
+      final downloadPercentages = downloadEvents.map((e) => e.percentage).toList();
       expect(downloadPercentages, isNotEmpty);
       expect(downloadPercentages.last, 1.0);
       for (int i = 1; i < downloadPercentages.length; i++) {
@@ -481,7 +477,8 @@ void main() {
         batchPacketCount: batchSize,
         firstDataTimeout: const Duration(milliseconds: 80),
         batchTimeout: const Duration(seconds: 2),
-      )
+      );
+      sync
         ..setDevice(_device)
         ..setLocalSync(local)
         ..testConnection = connection
@@ -536,7 +533,8 @@ void main() {
         batchPacketCount: batchSize,
         overallTimeout: const Duration(minutes: 30),
         now: () => fakeClock,
-      )
+      );
+      sync
         ..setDevice(_device)
         ..setLocalSync(local)
         ..testConnection = connection
@@ -589,7 +587,8 @@ void main() {
         _RecordingListener(),
         batchPacketCount: batchSize,
         batchTimeout: const Duration(minutes: 5),
-      )
+      );
+      sync
         ..setDevice(_device)
         ..setLocalSync(local)
         ..testConnection = connection
@@ -713,7 +712,8 @@ void main() {
         firstDataTimeout: const Duration(seconds: 5),
         inactivityTimeout: const Duration(milliseconds: 80),
         batchTimeout: const Duration(seconds: 10),
-      )
+      );
+      sync
         ..setDevice(_device)
         ..setLocalSync(local)
         ..testConnection = connection
@@ -862,8 +862,7 @@ void main() {
       expect(wal.status, WalStatus.synced);
     });
 
-    test('refuses to persist or advance when NOTIFY_DONE arrives with missing records or trailing partial bytes',
-        () async {
+    test('refuses to persist or advance on missing records or trailing partial bytes', () async {
       const startSeq = 800;
       const totalRecords = 5;
       final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
@@ -917,7 +916,8 @@ void main() {
         _RecordingListener(),
         batchPacketCount: 5,
         firstDataTimeout: const Duration(seconds: 10),
-      )
+      );
+      sync
         ..setDevice(_device)
         ..setLocalSync(local)
         ..testConnection = connection

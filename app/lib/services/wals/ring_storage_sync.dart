@@ -19,11 +19,10 @@ import 'package:omi/services/wals/wal.dart';
 import 'package:omi/services/wals/wal_interfaces.dart';
 
 class _BufferedRingRecord {
-  final int seq;
   final int timestamp;
   final List<List<int>> frames;
 
-  const _BufferedRingRecord({required this.seq, required this.timestamp, required this.frames});
+  const _BufferedRingRecord({required this.timestamp, required this.frames});
 }
 
 class _RingBatchResult {
@@ -818,7 +817,7 @@ class RingStorageSyncImpl implements RingStorageSync {
             final ts = RingProtocol.readRecordTimestamp(record);
             final audio = record.sublist(RingProtocol.timestampBytes);
             final frames = RingProtocol.parseAudioPayload(audio);
-            records.add(_BufferedRingRecord(seq: batchStartSeq + records.length, timestamp: ts, frames: frames));
+            records.add(_BufferedRingRecord(timestamp: ts, frames: frames));
           }
           onRecordsDrained(drained.length);
         }
