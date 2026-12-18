@@ -1,0 +1,934 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:omi/backend/preferences.dart';
+import 'package:omi/backend/schema/bt_device/bt_device.dart';
+import 'package:omi/backend/schema/conversation.dart';
+import 'package:omi/models/sync_state.dart';
+import 'package:omi/services/devices/connectors/device_connection.dart';
+import 'package:omi/services/devices/ring_protocol.dart';
+import 'package:omi/services/wals/ring_storage_sync.dart';
+import 'package:omi/services/wals/wal.dart';
+import 'package:omi/services/wals/wal_interfaces.dart';
+
+class _RecordingListener implements IWalSyncListener {
+  int walUpdatedCount = 0;
+
+  @override
+  void onWalUpdated() {
+    walUpdatedCount++;
+  }
+
+  @override
+  void onWalSynced(Wal wal, {ServerConversation? conversation}) {}
+}
+
+class _ProgressEvent {
+  final double percentage;
+  final double? speedKBps;
+  final SyncPhase? phase;
+
+  const _ProgressEvent(this.percentage, this.speedKBps, this.phase);
+}
+
+class _RecordingProgressListener implements IWalSyncProgressListener {
+  final events = <_ProgressEvent>[];
+
+  @override
+  void onWalSyncedProgress(
+    double percentage, {
+    double? speedKBps,
+    SyncPhase? phase,
+    int? currentFile,
+    int? totalFiles,
+    int? uploadedBytes,
+    int? totalBytesToUpload,
+  }) {
+    events.add(_ProgressEvent(percentage, speedKBps, phase));
+  }
+}
+
+class _ReadCall {
+  final int startSeq;
+  final int? packetCount;
+
+  const _ReadCall(this.startSeq, this.packetCount);
+}
+
+class _FakeLocalSync implements LocalWalSync {
+  _FakeLocalSync({required this.tempDirPath, this.failOnCall, this.onAdd});
+
+  final String tempDirPath;
+  final int? failOnCall;
+  final void Function(Wal wal, int callNumber)? onAdd;
+
+  final List<Wal> wals = [];
+  int addCalls = 0;
+  int duplicateSkips = 0;
+
+  @override
+  int get sessionGeneration => 7;
+
+  @override
+  Future<void> addExternalWal(Wal wal, {required int admittedGeneration}) async {
+    addCalls++;
+    expect(admittedGeneration, sessionGeneration);
+    // Verify the file was already flushed to disk before LocalWalSync registration.
+    final filePath = '$tempDirPath/${wal.filePath}';
+    expect(File(filePath).existsSync(), isTrue, reason: 'WAL file must exist on disk before registration');
+    onAdd?.call(wal, addCalls);
+    if (failOnCall == addCalls) {
+      throw const FileSystemException('Simulated disk full during registration');
+    }
+    if (wals.any((existing) => existing.id == wal.id)) {
+      duplicateSkips++;
+      return;
+    }
+    wals.add(wal);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Builds a 444-byte ring record: [ts:4 BE][packed frames:440].
+Uint8List _buildRingRecord({required int timestamp, required List<List<int>> frames}) {
+  final record = Uint8List(RingProtocol.recordSize);
+  final bd = ByteData.sublistView(record);
+  bd.setUint32(0, timestamp, Endian.big);
+
+  int offset = RingProtocol.timestampBytes;
+  for (final frame in frames) {
+    // Keep strictly within the 440B payload boundary (< audioPayloadBytes).
+    if (offset + 1 + frame.length >= RingProtocol.recordSize) break;
+    record[offset] = frame.length;
+    record.setRange(offset + 1, offset + 1 + frame.length, frame);
+    offset += 1 + frame.length;
+  }
+  return record;
+}
+
+Uint8List _encodeReadBegin(int startSeq, int packetCount) {
+  final bd = ByteData(13)
+    ..setUint8(0, RingProtocol.notifyReadBegin)
+    ..setUint64(1, startSeq, Endian.big)
+    ..setUint32(9, packetCount, Endian.big);
+  return bd.buffer.asUint8List();
+}
+
+Uint8List _encodeDone(int status, int nextSeq) {
+  final bd = ByteData(10)
+    ..setUint8(0, RingProtocol.notifyDone)
+    ..setUint8(1, status)
+    ..setUint64(2, nextSeq, Endian.big);
+  return bd.buffer.asUint8List();
+}
+
+Uint8List _encodeDataChunk(List<int> payload) {
+  return Uint8List.fromList([RingProtocol.notifyData, ...payload]);
+}
+
+/// Decodes frames from a flushed WAL binary file: [len:u32 LE][frame]...
+List<List<int>> _decodeWalFile(File file) {
+  final bytes = file.readAsBytesSync();
+  final bd = ByteData.sublistView(bytes);
+  final frames = <List<int>>[];
+  int offset = 0;
+  while (offset + 4 <= bytes.length) {
+    final len = bd.getUint32(offset, Endian.little);
+    offset += 4;
+    expect(offset + len <= bytes.length, isTrue);
+    frames.add(bytes.sublist(offset, offset + len));
+    offset += len;
+  }
+  expect(offset, bytes.length);
+  return frames;
+}
+
+typedef _BatchDriver = Future<void> Function(
+  int batchIndex,
+  int startSeq,
+  int? packetCount,
+  StreamController<List<int>> controller,
+);
+
+/// Stateful fake ring-buffer device connection simulating fw 3.0.20+ BLE ring
+/// storage protocol, including unaligned NOTIFY_DATA fragmentation, READ_BEGIN,
+/// DONE, ADVANCE persistence, and injectable per-batch faults.
+class _FakeRingConnection implements DeviceConnection {
+  _FakeRingConnection({
+    required this.readSeq,
+    required this.recordsBySeq,
+    this.rtcValid = true,
+    this.bleChunkSize = 180,
+    this.batchDriver,
+    this.advanceHandler,
+    this.onEvent,
+  }) : writeSeq = readSeq + recordsBySeq.length;
+
+  int readSeq;
+  final int writeSeq;
+  final Map<int, Uint8List> recordsBySeq;
+  final bool rtcValid;
+  final int bleChunkSize;
+  final _BatchDriver? batchDriver;
+  final Future<bool> Function(int newReadSeq, int advanceCall)? advanceHandler;
+  final void Function(String event)? onEvent;
+
+  final List<_ReadCall> readCalls = [];
+  final List<int> advanceCalls = [];
+  int stopCalls = 0;
+
+  StreamController<List<int>>? _activeController;
+
+  @override
+  Future<RingInfo?> getRingInfo() async {
+    return RingInfo(
+      readSeq: readSeq,
+      writeSeq: writeSeq,
+      capacityPackets: 100000,
+      droppedPackets: 0,
+      packetSize: RingProtocol.recordSize,
+    );
+  }
+
+  @override
+  Future<RingStatus?> getRingStatus() async {
+    final unread = writeSeq - readSeq;
+    return RingStatus(
+      usedBytes: unread * RingProtocol.recordSize,
+      unreadPackets: unread,
+      freeBytes: (100000 - unread) * RingProtocol.recordSize,
+      rtcValid: rtcValid ? 1 : 0,
+    );
+  }
+
+  @override
+  Future<StreamSubscription?> getBleStorageBytesListener({
+    required void Function(List<int>) onStorageBytesReceived,
+  }) async {
+    await _activeController?.close();
+    final controller = StreamController<List<int>>();
+    _activeController = controller;
+    return controller.stream.listen(onStorageBytesReceived);
+  }
+
+  @override
+  Future<bool> readRingFromSeq(int startSeq, {int? packetCount}) async {
+    final batchIndex = readCalls.length + 1;
+    readCalls.add(_ReadCall(startSeq, packetCount));
+    onEvent?.call('read:$startSeq:${packetCount ?? "all"}');
+
+    final controller = _activeController!;
+    final driver = batchDriver;
+    if (driver != null) {
+      unawaited(driver(batchIndex, startSeq, packetCount, controller));
+      return true;
+    }
+
+    unawaited(_streamDefaultBatch(startSeq, packetCount, controller));
+    return true;
+  }
+
+  Future<void> _streamDefaultBatch(int startSeq, int? packetCount, StreamController<List<int>> controller) async {
+    await Future<void>.delayed(Duration.zero);
+    if (controller.isClosed) return;
+
+    final available = writeSeq - startSeq;
+    final count = (packetCount == null || packetCount <= 0 || packetCount > available) ? available : packetCount;
+
+    controller.add(_encodeReadBegin(startSeq, count));
+
+    final allBytes = BytesBuilder(copy: false);
+    for (int i = 0; i < count; i++) {
+      allBytes.add(recordsBySeq[startSeq + i]!);
+    }
+    final raw = allBytes.takeBytes();
+    for (int offset = 0; offset < raw.length; offset += bleChunkSize) {
+      if (controller.isClosed) return;
+      final end = (offset + bleChunkSize < raw.length) ? offset + bleChunkSize : raw.length;
+      controller.add(_encodeDataChunk(raw.sublist(offset, end)));
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    if (!controller.isClosed) {
+      controller.add(_encodeDone(0, startSeq + count));
+    }
+  }
+
+  @override
+  Future<bool> advanceRing(int newReadSeq) async {
+    final callNum = advanceCalls.length + 1;
+    advanceCalls.add(newReadSeq);
+    onEvent?.call('advance:$newReadSeq');
+    final handler = advanceHandler;
+    if (handler != null) {
+      final ok = await handler(newReadSeq, callNum);
+      if (ok && newReadSeq >= readSeq && newReadSeq <= writeSeq) {
+        readSeq = newReadSeq;
+      }
+      return ok;
+    }
+    if (newReadSeq < readSeq || newReadSeq > writeSeq) {
+      return false;
+    }
+    readSeq = newReadSeq;
+    return true;
+  }
+
+  @override
+  Future<bool> stopStorageSync() async {
+    stopCalls++;
+    onEvent?.call('stop');
+    return true;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final _device = BtDevice(id: 'omi-ring-1', name: 'Omi', type: DeviceType.omi, rssi: -45);
+
+Map<int, Uint8List> _makeRecords({
+  required int startSeq,
+  required int count,
+  int baseTimestamp = 1700000000,
+  int framesPerRecord = 5,
+  int frameLength = 20,
+}) {
+  final map = <int, Uint8List>{};
+  for (int i = 0; i < count; i++) {
+    final seq = startSeq + i;
+    final frames = List<List<int>>.generate(framesPerRecord, (f) {
+      // Tag each frame with (seq, f) so tests can verify exact frame content.
+      final frame = List<int>.filled(frameLength, (seq + f) & 0xFF);
+      frame[0] = (seq >> 8) & 0xFF;
+      frame[1] = seq & 0xFF;
+      frame[2] = f & 0xFF;
+      return frame;
+    });
+    map[seq] = _buildRingRecord(timestamp: baseTimestamp + (i ~/ 20), frames: frames);
+  }
+  return map;
+}
+
+Wal _makeRingWal({required int unreadPackets, int framesPerRecord = 5}) {
+  const fps = 100;
+  final totalFrames = unreadPackets * framesPerRecord;
+  return Wal(
+    timerStart: 1700000000,
+    codec: BleAudioCodec.opus,
+    seconds: totalFrames ~/ fps,
+    status: WalStatus.miss,
+    storage: WalStorage.sdcard,
+    storageOffset: 0,
+    storageTotalBytes: unreadPackets * RingProtocol.recordSize,
+    fileNum: -1,
+    device: _device.id,
+    deviceModel: 'Omi',
+    totalFrames: totalFrames,
+    syncedFrameOffset: 0,
+  );
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late Directory tempDir;
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    await SharedPreferencesUtil.init();
+    tempDir = await Directory.systemTemp.createTemp('ring_storage_sync_test_');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('plugins.flutter.io/path_provider'),
+      (MethodCall methodCall) async {
+        if (methodCall.method == 'getApplicationDocumentsDirectory') {
+          return tempDir.path;
+        }
+        return null;
+      },
+    );
+  });
+
+  tearDown(() async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('plugins.flutter.io/path_provider'),
+      null,
+    );
+    if (tempDir.existsSync()) {
+      tempDir.deleteSync(recursive: true);
+    }
+  });
+
+  group('RingStorageSyncImpl chunked packetCount sync', () {
+    test('default batchPacketCount aligns with firmware chunking and WAL chunk size', () {
+      expect(RingStorageSyncImpl.defaultBatchPacketCount, 3600);
+      expect(RingStorageSyncImpl.defaultBatchPacketCount % 36, 0);
+      // 3600 * 444B = 1,598,400B (~1.52 MiB, ~80s at 20 KB/s, ~32s at 50 KB/s).
+      expect(RingStorageSyncImpl.defaultBatchPacketCount * RingProtocol.recordSize, 1598400);
+    });
+
+    test('splits unread ring into packetCount batches and advances after persisting each batch', () async {
+      const startSeq = 100;
+      const totalRecords = 25;
+      const batchSize = 10;
+      final events = <String>[];
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+
+      final local = _FakeLocalSync(
+        tempDirPath: tempDir.path,
+        onAdd: (wal, callNum) => events.add('register:$callNum:${wal.totalFrames}'),
+      );
+      final connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        bleChunkSize: 137, // unaligned BLE MTU chunking
+        onEvent: events.add,
+      );
+      final progress = _RecordingProgressListener();
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: batchSize)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll(progress: progress);
+
+      // 25 records split into 10 + 10 + 5.
+      expect(connection.readCalls.map((c) => [c.startSeq, c.packetCount]).toList(), [
+        [100, 10],
+        [110, 10],
+        [120, 5],
+      ]);
+      expect(connection.advanceCalls, [110, 120, 125]);
+      expect(connection.readSeq, 125);
+      expect(wal.status, WalStatus.synced);
+
+      // Exact safety order: every batch is registered on disk BEFORE advanceRing.
+      expect(events, [
+        'read:100:10',
+        'register:1:50',
+        'advance:110',
+        'read:110:10',
+        'register:2:50',
+        'advance:120',
+        'read:120:5',
+        'register:3:25',
+        'advance:125',
+      ]);
+
+      // All 125 frames preserved identically on disk with distinct WAL IDs.
+      expect(local.wals, hasLength(3));
+      expect(local.wals.map((w) => w.id).toSet(), hasLength(3));
+      final decodedFrames = <List<int>>[];
+      for (final savedWal in local.wals) {
+        decodedFrames.addAll(_decodeWalFile(File('${tempDir.path}/${savedWal.filePath}')));
+      }
+      expect(decodedFrames, hasLength(totalRecords * 5));
+      for (int i = 0; i < totalRecords; i++) {
+        final seq = startSeq + i;
+        for (int f = 0; f < 5; f++) {
+          final frame = decodedFrames[i * 5 + f];
+          expect(frame[0], (seq >> 8) & 0xFF);
+          expect(frame[1], seq & 0xFF);
+          expect(frame[2], f);
+        }
+      }
+
+      // Progress increases monotonically across batches without resetting to 0%.
+      final downloadPercentages = progress.events
+          .where((e) => e.phase == SyncPhase.downloadingFromDevice)
+          .map((e) => e.percentage)
+          .toList();
+      expect(downloadPercentages, isNotEmpty);
+      expect(downloadPercentages.last, 1.0);
+      for (int i = 1; i < downloadPercentages.length; i++) {
+        expect(downloadPercentages[i], greaterThanOrEqualTo(downloadPercentages[i - 1]));
+      }
+    });
+
+    test('timeout on batch 2 preserves batch 1 advance and next sync resumes from batch 2', () async {
+      const startSeq = 500;
+      const totalRecords = 20;
+      const batchSize = 10;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+      bool failBatchTwo = true;
+
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      late _FakeRingConnection connection;
+      connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        batchDriver: (batchIndex, seq, packetCount, controller) async {
+          if (failBatchTwo && seq == 510) {
+            // Simulate silent BLE stall on batch 2 (triggers firstDataTimeout).
+            return;
+          }
+          await connection._streamDefaultBatch(seq, packetCount, controller);
+        },
+      );
+
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(
+        _RecordingListener(),
+        batchPacketCount: batchSize,
+        firstDataTimeout: const Duration(milliseconds: 80),
+        batchTimeout: const Duration(seconds: 2),
+      )
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+
+      // Batch 1 succeeded & advanced to 510; batch 2 timed out without advancing.
+      expect(connection.advanceCalls, [510]);
+      expect(connection.readSeq, 510);
+      expect(connection.stopCalls, greaterThanOrEqualTo(1));
+      expect(local.wals, hasLength(1));
+      expect(wal.status, WalStatus.miss);
+
+      // Next sync session resumes directly from seq 510 (no re-read of 500..509).
+      failBatchTwo = false;
+      await sync.syncAll();
+
+      expect(connection.readCalls.last.startSeq, 510);
+      expect(connection.readCalls.last.packetCount, 10);
+      expect(connection.advanceCalls, [510, 520]);
+      expect(connection.readSeq, 520);
+      expect(local.wals, hasLength(2));
+      expect(wal.status, WalStatus.synced);
+    });
+
+    test('regression: overall budget expiry mid-backlog keeps prior batch advances instead of zero progress', () async {
+      const startSeq = 0;
+      const totalRecords = 30;
+      const batchSize = 10;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+
+      DateTime fakeClock = DateTime.utc(2026, 1, 1, 12, 0, 0);
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      late _FakeRingConnection connection;
+      connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        batchDriver: (batchIndex, seq, packetCount, controller) async {
+          await connection._streamDefaultBatch(seq, packetCount, controller);
+          // Simulate each batch consuming 20 minutes on a multi-GB slow BLE backlog.
+          // With a 30-minute overall budget, batch 1 completes & advances, then
+          // batch 2 starts with 10m left and advances past 40m -> budget exhausted
+          // before batch 3, proving forward progress instead of 0-byte loop.
+          fakeClock = fakeClock.add(const Duration(minutes: 20));
+        },
+      );
+
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(
+        _RecordingListener(),
+        batchPacketCount: batchSize,
+        overallTimeout: const Duration(minutes: 30),
+        now: () => fakeClock,
+      )
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+
+      // Batches 1 and 2 committed and advanced (20 of 30 records freed on device).
+      expect(connection.advanceCalls, [10, 20]);
+      expect(connection.readSeq, 20);
+      expect(local.wals, hasLength(2));
+      expect(wal.status, WalStatus.miss);
+
+      // Next sync picks up at seq 20 and drains the final 10 records.
+      await sync.syncAll();
+      expect(connection.advanceCalls, [10, 20, 30]);
+      expect(connection.readSeq, 30);
+      expect(local.wals, hasLength(3));
+      expect(wal.status, WalStatus.synced);
+    });
+
+    test('cancelSync mid-batch 2 unblocks immediately, keeps batch 1 advance, and skips batch 2 advance', () async {
+      const startSeq = 200;
+      const totalRecords = 20;
+      const batchSize = 10;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      late RingStorageSyncImpl sync;
+      late _FakeRingConnection connection;
+      connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        batchDriver: (batchIndex, seq, packetCount, controller) async {
+          if (batchIndex == 1) {
+            await connection._streamDefaultBatch(seq, packetCount, controller);
+            return;
+          }
+          // Batch 2 sends READ_BEGIN and partial data, then user cancels.
+          await Future<void>.delayed(Duration.zero);
+          controller.add(_encodeReadBegin(seq, packetCount!));
+          controller.add(_encodeDataChunk(records[seq]!));
+          await Future<void>.delayed(Duration.zero);
+          sync.cancelSync();
+        },
+      );
+
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      sync = RingStorageSyncImpl(
+        _RecordingListener(),
+        batchPacketCount: batchSize,
+        batchTimeout: const Duration(minutes: 5),
+      )
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      // Must return promptly on cancelSync() instead of hanging until batchTimeout.
+      await sync.syncAll().timeout(const Duration(seconds: 2));
+
+      expect(connection.advanceCalls, [210]);
+      expect(connection.readSeq, 210);
+      expect(connection.stopCalls, greaterThanOrEqualTo(1));
+      expect(local.wals, hasLength(1));
+      expect(wal.status, WalStatus.miss);
+    });
+
+    test('BLE disconnect or DONE error status on batch 2 keeps batch 1 advance and skips batch 2 advance', () async {
+      const startSeq = 300;
+      const totalRecords = 20;
+      const batchSize = 10;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      late _FakeRingConnection connection;
+      connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        batchDriver: (batchIndex, seq, packetCount, controller) async {
+          if (batchIndex == 1) {
+            await connection._streamDefaultBatch(seq, packetCount, controller);
+            return;
+          }
+          // Batch 2 emits non-zero DONE status (firmware read error).
+          await Future<void>.delayed(Duration.zero);
+          controller.add(_encodeReadBegin(seq, packetCount!));
+          controller.add(_encodeDataChunk(records[seq]!));
+          controller.add(_encodeDone(9, seq + 1)); // STORAGE_NOT_READY
+        },
+      );
+
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: batchSize)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+
+      expect(connection.advanceCalls, [310]);
+      expect(connection.readSeq, 310);
+      expect(local.wals, hasLength(1));
+      expect(wal.status, WalStatus.miss);
+    });
+
+    test('BLE stream disconnect mid-batch 2 keeps batch 1 advance and skips batch 2 advance', () async {
+      const startSeq = 350;
+      const totalRecords = 20;
+      const batchSize = 10;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      late _FakeRingConnection connection;
+      connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        batchDriver: (batchIndex, seq, packetCount, controller) async {
+          if (batchIndex == 1) {
+            await connection._streamDefaultBatch(seq, packetCount, controller);
+            return;
+          }
+          // Batch 2 closes the BLE stream halfway without NOTIFY_DONE.
+          await Future<void>.delayed(Duration.zero);
+          controller.add(_encodeReadBegin(seq, packetCount!));
+          controller.add(_encodeDataChunk(records[seq]!));
+          await controller.close();
+        },
+      );
+
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: batchSize)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+
+      expect(connection.advanceCalls, [360]);
+      expect(connection.readSeq, 360);
+      expect(local.wals, hasLength(1));
+      expect(wal.status, WalStatus.miss);
+    });
+
+    test('mid-batch inactivity stall triggers inactivityTimeout without advancing stalled batch', () async {
+      const startSeq = 380;
+      const totalRecords = 20;
+      const batchSize = 10;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      late _FakeRingConnection connection;
+      connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        batchDriver: (batchIndex, seq, packetCount, controller) async {
+          if (batchIndex == 1) {
+            await connection._streamDefaultBatch(seq, packetCount, controller);
+            return;
+          }
+          // Batch 2 starts streaming 1 record, then stalls indefinitely.
+          await Future<void>.delayed(Duration.zero);
+          controller.add(_encodeReadBegin(seq, packetCount!));
+          controller.add(_encodeDataChunk(records[seq]!));
+        },
+      );
+
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(
+        _RecordingListener(),
+        batchPacketCount: batchSize,
+        firstDataTimeout: const Duration(seconds: 5),
+        inactivityTimeout: const Duration(milliseconds: 80),
+        batchTimeout: const Duration(seconds: 10),
+      )
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll().timeout(const Duration(seconds: 2));
+
+      expect(connection.advanceCalls, [390]);
+      expect(connection.readSeq, 390);
+      expect(connection.stopCalls, greaterThanOrEqualTo(1));
+      expect(local.wals, hasLength(1));
+      expect(wal.status, WalStatus.miss);
+    });
+
+    test('LocalWalSync registration failure on batch 2 does not advance batch 2', () async {
+      const startSeq = 400;
+      const totalRecords = 20;
+      const batchSize = 10;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+
+      final local = _FakeLocalSync(tempDirPath: tempDir.path, failOnCall: 2);
+      final connection = _FakeRingConnection(readSeq: startSeq, recordsBySeq: records);
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: batchSize)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+
+      expect(connection.advanceCalls, [410]);
+      expect(connection.readSeq, 410);
+      expect(local.wals, hasLength(1));
+      expect(wal.status, WalStatus.miss);
+    });
+
+    test('advanceRing failure stops sync and retry deduplicates already-registered WAL', () async {
+      const startSeq = 600;
+      const totalRecords = 20;
+      const batchSize = 10;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+      bool rejectFirstAdvance = true;
+
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      final connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        advanceHandler: (newReadSeq, callNum) async {
+          if (rejectFirstAdvance) {
+            rejectFirstAdvance = false;
+            return false;
+          }
+          return true;
+        },
+      );
+
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: batchSize)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      // First attempt: batch 1 registers WAL, advanceRing returns false -> stops before batch 2.
+      await sync.syncAll();
+      expect(connection.readCalls, hasLength(1));
+      expect(connection.advanceCalls, [610]);
+      expect(connection.readSeq, 600);
+      expect(local.wals, hasLength(1));
+      expect(wal.status, WalStatus.miss);
+
+      // Second attempt: re-reads batch 1, LocalWalSync deduplicates by Wal.id, advances both batches.
+      await sync.syncAll();
+      expect(local.duplicateSkips, 1);
+      expect(local.wals, hasLength(2));
+      expect(connection.advanceCalls, [610, 610, 620]);
+      expect(connection.readSeq, 620);
+      expect(wal.status, WalStatus.synced);
+    });
+
+    test('absorbs sub-10s tail into preceding 180s chunk instead of emitting a tiny fragment WAL', () async {
+      // 3,600 records * 5 frames = 18,000 frames (180s). Add 10 records (50 frames = 0.5s).
+      const startSeq = 1000;
+      const totalRecords = 3610;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5, frameLength: 10);
+
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      final connection = _FakeRingConnection(readSeq: startSeq, recordsBySeq: records, bleChunkSize: 44400);
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: totalRecords)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+
+      // Tail of 50 frames (0.5s < 10s) is absorbed into the 180s chunk -> 1 WAL with all 18,050 frames.
+      expect(local.wals, hasLength(1));
+      expect(local.wals.first.totalFrames, totalRecords * 5);
+      expect(connection.advanceCalls, [startSeq + totalRecords]);
+      expect(wal.status, WalStatus.synced);
+    });
+
+    test('handles small single-batch data cleanly', () async {
+      const startSeq = 42;
+      const totalRecords = 4;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      final connection = _FakeRingConnection(readSeq: startSeq, recordsBySeq: records);
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: 100)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+
+      expect(connection.readCalls, hasLength(1));
+      expect(connection.readCalls.first.startSeq, 42);
+      expect(connection.readCalls.first.packetCount, 4);
+      expect(connection.advanceCalls, [46]);
+      expect(local.wals, hasLength(1));
+      expect(local.wals.first.totalFrames, 20);
+      expect(wal.status, WalStatus.synced);
+    });
+
+    test('handles empty ring (unread == 0) without calling read or advance', () async {
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      final connection = _FakeRingConnection(readSeq: 77, recordsBySeq: {});
+      final wal = _makeRingWal(unreadPackets: 10);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: 10)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+
+      expect(connection.readCalls, isEmpty);
+      expect(connection.advanceCalls, isEmpty);
+      expect(local.wals, isEmpty);
+      expect(wal.status, WalStatus.synced);
+    });
+
+    test('refuses to persist or advance when NOTIFY_DONE arrives with missing records or trailing partial bytes',
+        () async {
+      const startSeq = 800;
+      const totalRecords = 5;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      final connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        batchDriver: (batchIndex, seq, packetCount, controller) async {
+          await Future<void>.delayed(Duration.zero);
+          controller.add(_encodeReadBegin(seq, 5));
+          // Send only 4 records + 100 trailing bytes, then falsely claim nextSeq = seq + 5.
+          for (int i = 0; i < 4; i++) {
+            controller.add(_encodeDataChunk(records[seq + i]!));
+          }
+          controller.add(_encodeDataChunk(records[seq + 4]!.sublist(0, 100)));
+          controller.add(_encodeDone(0, seq + 5));
+        },
+      );
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: 5)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+
+      expect(connection.advanceCalls, isEmpty);
+      expect(local.wals, isEmpty);
+      expect(wal.status, WalStatus.miss);
+    });
+
+    test('aborts promptly when firmware rejects CMD_RING_READ with non-zero NOTIFY_ACK', () async {
+      const startSeq = 900;
+      const totalRecords = 5;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      final connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        batchDriver: (batchIndex, seq, packetCount, controller) async {
+          await Future<void>.delayed(Duration.zero);
+          // SEQ_OUT_OF_RANGE (10)
+          controller.add(Uint8List.fromList([RingProtocol.notifyAck, 10]));
+        },
+      );
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(
+        _RecordingListener(),
+        batchPacketCount: 5,
+        firstDataTimeout: const Duration(seconds: 10),
+      )
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      // Must abort immediately on non-zero ACK rather than waiting 10s for firstDataTimeout.
+      await sync.syncAll().timeout(const Duration(seconds: 2));
+
+      expect(connection.advanceCalls, isEmpty);
+      expect(local.wals, isEmpty);
+      expect(wal.status, WalStatus.miss);
+    });
+  });
+}

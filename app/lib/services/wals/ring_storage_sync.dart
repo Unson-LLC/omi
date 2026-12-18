@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
@@ -17,6 +18,34 @@ import 'package:omi/services/services.dart';
 import 'package:omi/services/wals/wal.dart';
 import 'package:omi/services/wals/wal_interfaces.dart';
 
+class _BufferedRingRecord {
+  final int seq;
+  final int timestamp;
+  final List<List<int>> frames;
+
+  const _BufferedRingRecord({required this.seq, required this.timestamp, required this.frames});
+}
+
+class _RingBatchResult {
+  final bool reachedDone;
+  final bool doneOk;
+  final int batchStartSeq;
+  final int? beginPacketCount;
+  final int? doneNextSeq;
+  final int pendingBytes;
+  final List<_BufferedRingRecord> records;
+
+  const _RingBatchResult({
+    required this.reachedDone,
+    required this.doneOk,
+    required this.batchStartSeq,
+    required this.beginPacketCount,
+    required this.doneNextSeq,
+    required this.pendingBytes,
+    required this.records,
+  });
+}
+
 /// Ring-buffer storage sync for firmware 3.0.20+ (omi PR #7216).
 ///
 /// Wire layout (per record, packet_size = 444 bytes):
@@ -31,15 +60,47 @@ import 'package:omi/services/wals/wal_interfaces.dart';
 ///   0x04 DONE            [0x04][status][next_seq:u64 BE]
 ///   0x05 READ_BEGIN      [0x05][transfer_start_seq:u64 BE][packet_count:u32 BE]
 ///
-/// Data-safety invariant: CMD_RING_ADVANCE is sent ONLY after NOTIFY_DONE arrives
-/// AND every chunk we received during the transfer has been handed to LocalWalSync.
-/// On any failure (cancel, BLE drop, NOTIFY_DONE error status) the ring is left
-/// untouched — the next sync session resumes from the same read_seq.
+/// Chunked sync & data-safety invariant:
+/// Unread ring records are fetched in bounded batches via CMD_RING_READ with
+/// an explicit packetCount so large backlogs make durable forward progress
+/// within slow BLE sessions. For each batch, CMD_RING_ADVANCE(done.nextSeq) is
+/// sent ONLY after NOTIFY_DONE(ok) arrives with all expected records intact,
+/// every frame in that batch has been flushed to disk and registered with
+/// LocalWalSync without error, and the sync was not cancelled. On any failure
+/// (cancel, BLE drop, timeout, NOTIFY_DONE error status, truncated stream, or
+/// flush error), the failed batch is NOT advanced while prior completed batches
+/// keep their committed progress for the next sync session.
 class RingStorageSyncImpl implements RingStorageSync {
+  /// Default packets requested per CMD_RING_READ batch.
+  ///
+  /// 3,600 records * 444B = 1,598,400B (~1.52 MiB) = 100 * firmware
+  /// STORAGE_CHUNK_COUNT (36). For standard Opus (100 fps, 80B/frame, 5
+  /// frames/record), 3,600 records equals 18,000 frames (180s = 1x
+  /// [sdcardChunkSizeSecs]), completing in ~32s at 50 KB/s or ~80s at 20 KB/s.
+  static const int defaultBatchPacketCount = 3600;
+
+  /// Minimum leftover tail duration (seconds) to emit as a separate WAL chunk
+  /// when splitting a batch that already produced a full chunk. Smaller tails
+  /// are absorbed into the preceding chunk to avoid sub-10s fragment WALs.
+  static const int minTailChunkSeconds = 10;
+
+  static const Duration defaultFirstDataTimeout = Duration(seconds: 5);
+  static const Duration defaultInactivityTimeout = Duration(seconds: 30);
+  static const Duration defaultBatchTimeout = Duration(minutes: 5);
+  static const Duration defaultOverallTimeout = Duration(minutes: 30);
+
+  final int _batchPacketCount;
+  final Duration _firstDataTimeout;
+  final Duration _inactivityTimeout;
+  final Duration _batchTimeout;
+  final Duration _overallTimeout;
+  final DateTime Function() _now;
+
   List<Wal> _wals = [];
   BtDevice? _device;
 
   StreamSubscription? _notifyStream;
+  Completer<bool>? _activeBatchCompleter;
   String? _activeSyncDeviceId;
   bool _firmwareStopRequested = false;
 
@@ -57,7 +118,21 @@ class RingStorageSyncImpl implements RingStorageSync {
   @override
   double get currentSpeedKBps => _currentSpeedKBps;
 
-  RingStorageSyncImpl(this.listener);
+  RingStorageSyncImpl(
+    this.listener, {
+    int batchPacketCount = defaultBatchPacketCount,
+    Duration firstDataTimeout = defaultFirstDataTimeout,
+    Duration inactivityTimeout = defaultInactivityTimeout,
+    Duration batchTimeout = defaultBatchTimeout,
+    Duration overallTimeout = defaultOverallTimeout,
+    DateTime Function()? now,
+  })  : assert(batchPacketCount > 0, 'batchPacketCount must be positive'),
+        _batchPacketCount = batchPacketCount,
+        _firstDataTimeout = firstDataTimeout,
+        _inactivityTimeout = inactivityTimeout,
+        _batchTimeout = batchTimeout,
+        _overallTimeout = overallTimeout,
+        _now = now ?? DateTime.now;
 
   @visibleForTesting
   set testWals(List<Wal> wals) => _wals = wals;
@@ -66,6 +141,11 @@ class RingStorageSyncImpl implements RingStorageSync {
 
   @visibleForTesting
   set testConnection(DeviceConnection? connection) => _testConnection = connection;
+
+  Future<DeviceConnection?> _ensureConnection(String deviceId) async {
+    if (_testConnection != null) return _testConnection;
+    return ServiceManager.instance().device.ensureConnection(deviceId);
+  }
 
   @override
   void setLocalSync(LocalWalSync localSync) {
@@ -83,6 +163,10 @@ class RingStorageSyncImpl implements RingStorageSync {
     _isCancelled = true;
     Logger.debug('RingStorageSync: Cancel requested');
 
+    final completer = _activeBatchCompleter;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(false);
+    }
     final sub = _notifyStream;
     if (sub != null) {
       unawaited(sub.cancel());
@@ -98,9 +182,9 @@ class RingStorageSyncImpl implements RingStorageSync {
     if (deviceId == null || deviceId.isEmpty) return;
 
     try {
-      final connection = await ServiceManager.instance().device.ensureConnection(deviceId);
+      final connection = await _ensureConnection(deviceId);
       if (connection == null) return;
-      // CMD_STOP_SYNC (0x03) — does not persist progress; data stays in the ring.
+      // CMD_STOP_SYNC (0x03) — stops in-flight streaming without advancing.
       await connection.stopStorageSync();
       Logger.debug('RingStorageSync: STOP command sent');
     } catch (e) {
@@ -111,6 +195,7 @@ class RingStorageSyncImpl implements RingStorageSync {
   void _resetSyncState() {
     _isCancelled = false;
     _isSyncing = false;
+    _activeBatchCompleter = null;
     _activeSyncDeviceId = null;
     _firmwareStopRequested = false;
     _totalBytesDownloaded = 0;
@@ -121,7 +206,7 @@ class RingStorageSyncImpl implements RingStorageSync {
   void _updateSpeed(int newBytes) {
     _totalBytesDownloaded += newBytes;
     if (_downloadStartTime != null) {
-      final elapsedSeconds = DateTime.now().difference(_downloadStartTime!).inMilliseconds / 1000.0;
+      final elapsedSeconds = _now().difference(_downloadStartTime!).inMilliseconds / 1000.0;
       if (elapsedSeconds > 0.5) {
         _currentSpeedKBps = (_totalBytesDownloaded / 1024.0) / elapsedSeconds;
       }
@@ -134,7 +219,7 @@ class RingStorageSyncImpl implements RingStorageSync {
   Future<bool> hasFilesToSync() async {
     if (_device == null) return false;
     try {
-      final connection = await ServiceManager.instance().device.ensureConnection(_device!.id);
+      final connection = await _ensureConnection(_device!.id);
       if (connection == null) return false;
       final status = await connection.getRingStatus();
       final result = status != null && status.unreadPackets > 0;
@@ -165,7 +250,7 @@ class RingStorageSyncImpl implements RingStorageSync {
     }
 
     try {
-      final connection = await ServiceManager.instance().device.ensureConnection(_device!.id);
+      final connection = await _ensureConnection(_device!.id);
       if (connection == null) return;
 
       final status = await connection.getRingStatus();
@@ -198,7 +283,7 @@ class RingStorageSyncImpl implements RingStorageSync {
         return;
       }
 
-      final displayTimerStart = DateTime.now().millisecondsSinceEpoch ~/ 1000 - estimatedSecs;
+      final displayTimerStart = _now().millisecondsSinceEpoch ~/ 1000 - estimatedSecs;
       _wals = [
         Wal(
           codec: codec,
@@ -279,7 +364,7 @@ class RingStorageSyncImpl implements RingStorageSync {
   Future<bool> _clearRingOnDevice() async {
     if (_device == null) return false;
     try {
-      final connection = _testConnection ?? await ServiceManager.instance().device.ensureConnection(_device!.id);
+      final connection = await _ensureConnection(_device!.id);
       if (connection == null) return false;
       final ok = await connection.clearRing();
       Logger.debug('RingStorageSync._clearRingOnDevice: ok=$ok');
@@ -314,16 +399,23 @@ class RingStorageSyncImpl implements RingStorageSync {
     DebugLogManager.logInfo('RingStorageSync: Starting sync');
 
     final resp = SyncLocalFilesResponse(newConversationIds: [], updatedConversationIds: []);
+    bool allComplete = true;
 
     try {
       for (final wal in wals) {
-        if (_isCancelled) break;
+        if (_isCancelled) {
+          allComplete = false;
+          break;
+        }
         final complete = await _syncRing(wal, progress: progress);
         if (!complete) {
-          // Leave wal.status as miss so the next sync session retries it.
-          // This preserves the "resume from same read_seq" guarantee — pairing
-          // with the no-advance-on-failure invariant in _syncRing.
-          Logger.debug('RingStorageSync: Ring transfer incomplete; ring untouched, will resume next sync');
+          allComplete = false;
+          // Leave wal.status as miss so the next sync session resumes from the
+          // last advanced read_seq. Prior completed batches keep their progress.
+          Logger.debug(
+            'RingStorageSync: Ring transfer incomplete; completed batches were advanced, '
+            'remaining unread data will resume next sync',
+          );
           listener.onWalUpdated();
           break;
         }
@@ -331,13 +423,16 @@ class RingStorageSyncImpl implements RingStorageSync {
         listener.onWalUpdated();
       }
     } catch (e) {
+      allComplete = false;
       Logger.debug('RingStorageSync.syncAll: error: $e');
       DebugLogManager.logError(e, null, 'RingStorageSync failed', {'device': _device?.id});
     } finally {
       _isSyncing = false;
     }
 
-    progress?.onWalSyncedProgress(1.0, speedKBps: _currentSpeedKBps);
+    if (allComplete) {
+      progress?.onWalSyncedProgress(1.0, speedKBps: _currentSpeedKBps, phase: SyncPhase.downloadingFromDevice);
+    }
     return resp;
   }
 
@@ -346,12 +441,12 @@ class RingStorageSyncImpl implements RingStorageSync {
     _resetSyncState();
     _isSyncing = true;
     try {
-      progress?.onWalSyncedProgress(0.0);
+      progress?.onWalSyncedProgress(0.0, phase: SyncPhase.downloadingFromDevice);
       final complete = await _syncRing(wal, progress: progress);
       if (complete) {
         wal.status = WalStatus.synced;
+        progress?.onWalSyncedProgress(1.0, speedKBps: _currentSpeedKBps, phase: SyncPhase.downloadingFromDevice);
       }
-      progress?.onWalSyncedProgress(1.0, speedKBps: _currentSpeedKBps);
       listener.onWalUpdated();
     } catch (e) {
       Logger.debug('RingStorageSync.syncWal: error: $e');
@@ -361,20 +456,22 @@ class RingStorageSyncImpl implements RingStorageSync {
     return SyncLocalFilesResponse(newConversationIds: [], updatedConversationIds: []);
   }
 
-  /// Pull the unread ring contents from the device, parse opus frames, register
-  /// chunks with LocalWalSync, then advance the ring iff NOTIFY_DONE arrived.
-  /// Returns true if the transfer ran to completion (DONE received and acted on).
+  /// Pull the unread ring contents in bounded packetCount batches, flush and
+  /// register each completed batch with LocalWalSync, and advance the ring
+  /// after every batch that persists cleanly.
+  /// Returns true iff the entire unread snapshot completed cleanly.
   Future<bool> _syncRing(Wal wal, {IWalSyncProgressListener? progress}) async {
     if (_device == null) return false;
     final admittedGeneration = _localSync?.sessionGeneration ?? -1;
-    final connection = await ServiceManager.instance().device.ensureConnection(_device!.id);
+    final connection = await _ensureConnection(_device!.id);
     if (connection == null) throw Exception('Device not connected');
 
     _activeSyncDeviceId = _device!.id;
-    _downloadStartTime = DateTime.now();
+    _downloadStartTime = _now();
     _totalBytesDownloaded = 0;
+    final overallDeadline = _downloadStartTime!.add(_overallTimeout);
 
-    // Snapshot ring state so we know what range we're consuming.
+    // Snapshot ring state so we know the unread range for this sync pass.
     final ringInfo = await connection.getRingInfo();
     if (ringInfo == null) {
       Logger.debug('RingStorageSync._syncRing: getRingInfo returned null');
@@ -392,57 +489,270 @@ class RingStorageSyncImpl implements RingStorageSync {
     final status = await connection.getRingStatus();
     final rtcValid = status?.isRtcValid ?? false;
 
-    final completer = Completer<bool>();
-    final reassembler = RingRecordReassembler();
-    final List<List<int>> bytesData = []; // parsed opus frames awaiting flush
-    int recordsConsumed = 0;
-    int? firstRecordTs;
-    int chunkTimerStart = 0; // updated as chunks flush
-    final fps = wal.codec.getFramesPerSecond();
-    final chunkFrames = sdcardChunkSizeSecs * fps;
-    int? doneNextSeq;
-    bool doneOk = false;
-    bool flushError = false;
-    Future<void>? inFlightFlush;
-    Timer? firstDataTimer;
-    bool firstDataReceived = false;
+    final int targetWriteSeq = ringInfo.writeSeq;
+    int currentSeq = ringInfo.readSeq;
+    final int totalTargetBytes = ringInfo.unreadPackets * RingProtocol.recordSize;
+    final int progressTotalBytes = totalTargetBytes > 0 ? totalTargetBytes : wal.storageTotalBytes;
 
-    DateTime lastProgressUpdate = DateTime.now();
+    final int fps = wal.codec.getFramesPerSecond();
+    final int effectiveFps = fps > 0 ? fps : 1;
+    final int chunkFrames = sdcardChunkSizeSecs * effectiveFps;
+    final int minTailFrames = min(minTailChunkSeconds * effectiveFps, chunkFrames ~/ 2);
+
+    int totalRecordsConsumed = 0;
+    double lastReportedProgress = 0.0;
+    int? chunkTimerStart;
+    int batchNumber = 0;
+    DateTime lastProgressUpdate = _now();
     const progressInterval = Duration(milliseconds: 200);
 
-    // Flush exactly [chunkFrames] frames at a time; on DONE, flush whatever is left.
-    Future<void> flushChunks({required bool finalFlush}) async {
-      while (bytesData.length >= chunkFrames || (finalFlush && bytesData.isNotEmpty)) {
-        final take = bytesData.length >= chunkFrames ? chunkFrames : bytesData.length;
-        final chunk = bytesData.sublist(0, take);
-        bytesData.removeRange(0, take);
-        try {
-          final file = await _flushToDisk(wal, chunk, chunkTimerStart);
-          await _registerWithLocalSync(wal, file, chunkTimerStart, chunk.length, admittedGeneration);
-        } catch (e) {
-          Logger.debug('RingStorageSync._syncRing: flush error: $e');
-          flushError = true;
-          rethrow;
+    void reportProgress({bool force = false}) {
+      if (progressTotalBytes <= 0) return;
+      final now = _now();
+      if (!force && now.difference(lastProgressUpdate) < progressInterval) return;
+      lastProgressUpdate = now;
+      final consumedBytes = totalRecordsConsumed * RingProtocol.recordSize;
+      final pct = (consumedBytes / progressTotalBytes).clamp(0.0, 1.0);
+      if (pct > lastReportedProgress) {
+        lastReportedProgress = pct;
+      }
+      progress?.onWalSyncedProgress(
+        lastReportedProgress,
+        speedKBps: _currentSpeedKBps,
+        phase: SyncPhase.downloadingFromDevice,
+      );
+    }
+
+    Future<void> emitChunk(List<List<int>> chunk, int? firstTs) async {
+      final int ts;
+      final currentTs = chunkTimerStart;
+      if (currentTs == null) {
+        if (rtcValid && firstTs != null && firstTs > 0) {
+          ts = firstTs;
+        } else {
+          final frameLen = wal.codec.getFramesLengthInBytes();
+          final framesPerRecord = frameLen > 0 ? RingProtocol.audioPayloadBytes ~/ (frameLen + 1) : 0;
+          final fallbackFrames = wal.totalFrames > 0 ? wal.totalFrames : framesPerRecord * ringInfo.unreadPackets;
+          final estSecs = fallbackFrames ~/ effectiveFps;
+          ts = _now().millisecondsSinceEpoch ~/ 1000 - estSecs;
         }
-        chunkTimerStart += chunk.length ~/ (fps == 0 ? 1 : fps);
-        if (finalFlush && bytesData.isEmpty) break;
+      } else {
+        ts = (rtcValid && firstTs != null && firstTs > currentTs) ? firstTs : currentTs;
+      }
+
+      final file = await _flushToDisk(wal, chunk, ts);
+      await _registerWithLocalSync(wal, file, ts, chunk.length, admittedGeneration);
+
+      final durationSecs = chunk.length ~/ effectiveFps;
+      chunkTimerStart = ts + (durationSecs > 0 ? durationSecs : 1);
+    }
+
+    Future<void> persistBatchRecords(List<_BufferedRingRecord> records) async {
+      int remainingBatchFrames = 0;
+      for (final record in records) {
+        remainingBatchFrames += record.frames.length;
+      }
+      if (remainingBatchFrames == 0) return;
+
+      final List<List<int>> pendingFrames = [];
+      int? currentChunkFirstTs;
+
+      for (final record in records) {
+        if (record.frames.isEmpty) continue;
+        if (pendingFrames.isEmpty) {
+          currentChunkFirstTs = record.timestamp;
+        }
+        pendingFrames.addAll(record.frames);
+        remainingBatchFrames -= record.frames.length;
+
+        while (pendingFrames.length >= chunkFrames) {
+          final leftoverAfterCut = (pendingFrames.length - chunkFrames) + remainingBatchFrames;
+          if (leftoverAfterCut > 0 && leftoverAfterCut < minTailFrames) {
+            // Keep a small (< minTailChunkSeconds) tail attached to this chunk
+            // rather than emitting a tiny fragment WAL at the batch boundary.
+            break;
+          }
+          final chunk = pendingFrames.sublist(0, chunkFrames);
+          pendingFrames.removeRange(0, chunkFrames);
+          await emitChunk(chunk, currentChunkFirstTs);
+          currentChunkFirstTs = pendingFrames.isNotEmpty ? record.timestamp : null;
+        }
+      }
+
+      if (pendingFrames.isNotEmpty) {
+        await emitChunk(pendingFrames, currentChunkFirstTs);
       }
     }
 
+    Logger.debug(
+      'RingStorageSync: starting chunked sync from seq=$currentSeq to write=$targetWriteSeq '
+      '(unread=${ringInfo.unreadPackets}, batchPacketCount=$_batchPacketCount)',
+    );
+
+    while (currentSeq < targetWriteSeq && !_isCancelled) {
+      final remainingOverall = overallDeadline.difference(_now());
+      if (remainingOverall <= Duration.zero) {
+        Logger.debug(
+          'RingStorageSync: overall transfer budget (${_overallTimeout.inMinutes}m) exhausted '
+          'after $batchNumber batches (advanced to seq=$currentSeq, remaining=${targetWriteSeq - currentSeq})',
+        );
+        return false;
+      }
+
+      final effectiveBatchTimeout = remainingOverall < _batchTimeout ? remainingOverall : _batchTimeout;
+      final remainingPackets = targetWriteSeq - currentSeq;
+      final requestCount = min(_batchPacketCount, remainingPackets);
+      batchNumber += 1;
+
+      final batch = await _receiveBatch(
+        connection: connection,
+        startSeq: currentSeq,
+        packetCount: requestCount,
+        batchNumber: batchNumber,
+        batchTimeout: effectiveBatchTimeout,
+        onRecordsDrained: (count) {
+          totalRecordsConsumed += count;
+          reportProgress();
+        },
+      );
+      if (batch == null) {
+        return false;
+      }
+
+      final int? nextSeq = batch.doneNextSeq;
+      final int expectedBatchRecords = nextSeq != null ? nextSeq - batch.batchStartSeq : -1;
+      if (!batch.reachedDone ||
+          !batch.doneOk ||
+          _isCancelled ||
+          nextSeq == null ||
+          batch.batchStartSeq != currentSeq ||
+          nextSeq < currentSeq ||
+          batch.pendingBytes != 0 ||
+          batch.records.length != expectedBatchRecords) {
+        Logger.debug(
+          'RingStorageSync: batch $batchNumber incomplete; skipping advance '
+          '(reachedDone=${batch.reachedDone} doneOk=${batch.doneOk} cancelled=$_isCancelled '
+          'startSeq=${batch.batchStartSeq} currentSeq=$currentSeq nextSeq=$nextSeq '
+          'records=${batch.records.length} expected=$expectedBatchRecords pendingBytes=${batch.pendingBytes})',
+        );
+        return false;
+      }
+
+      if (expectedBatchRecords == 0) {
+        Logger.debug('RingStorageSync: batch $batchNumber returned 0 records (EOF at seq=$currentSeq)');
+        return true;
+      }
+
+      try {
+        await persistBatchRecords(batch.records);
+      } catch (e) {
+        Logger.debug('RingStorageSync: batch $batchNumber persist error (skipping advance): $e');
+        return false;
+      }
+
+      if (_isCancelled) {
+        Logger.debug('RingStorageSync: cancelled after batch $batchNumber persist; skipping advance');
+        return false;
+      }
+
+      bool advanceOk = false;
+      try {
+        advanceOk = await connection.advanceRing(nextSeq);
+      } catch (e) {
+        Logger.debug('RingStorageSync: batch $batchNumber advance(seq=$nextSeq) error: $e');
+        advanceOk = false;
+      }
+
+      Logger.debug(
+        'RingStorageSync: batch $batchNumber advance(seq=$nextSeq) -> $advanceOk '
+        '(batchRecords=${batch.records.length}, totalRecords=$totalRecordsConsumed)',
+      );
+      DebugLogManager.logEvent('ring_sync_advanced', {
+        'batch': batchNumber,
+        'records': batch.records.length,
+        'total_records': totalRecordsConsumed,
+        'next_seq': nextSeq,
+        'advance_ok': advanceOk,
+      });
+
+      if (!advanceOk) {
+        return false;
+      }
+
+      currentSeq = nextSeq;
+      wal.storageOffset = totalRecordsConsumed * RingProtocol.recordSize;
+      reportProgress(force: true);
+
+      final beginPacketCount = batch.beginPacketCount;
+      if (beginPacketCount != null && beginPacketCount < requestCount) {
+        Logger.debug(
+          'RingStorageSync: device reported $beginPacketCount < requested $requestCount packets; '
+          'transfer complete at seq=$currentSeq',
+        );
+        return true;
+      }
+    }
+
+    return !_isCancelled && currentSeq >= targetWriteSeq;
+  }
+
+  /// Receive a single CMD_RING_READ batch over BLE until NOTIFY_DONE, error,
+  /// cancel, or timeout. Always cancels the notification subscription before
+  /// returning so subsequent CMD_RING_ADVANCE calls do not contend on it.
+  Future<_RingBatchResult?> _receiveBatch({
+    required DeviceConnection connection,
+    required int startSeq,
+    required int packetCount,
+    required int batchNumber,
+    required Duration batchTimeout,
+    required void Function(int drainedCount) onRecordsDrained,
+  }) async {
+    final completer = Completer<bool>();
+    final reassembler = RingRecordReassembler();
+    final List<_BufferedRingRecord> records = [];
+    int batchStartSeq = startSeq;
+    int? beginPacketCount;
+    int? doneNextSeq;
+    bool doneOk = false;
+    bool firstDataReceived = false;
+    bool batchTimedOut = false;
+    Timer? firstDataTimer;
+    Timer? inactivityTimer;
+
+    void resetInactivityTimer() {
+      inactivityTimer?.cancel();
+      inactivityTimer = Timer(_inactivityTimeout, () {
+        if (!completer.isCompleted) {
+          batchTimedOut = true;
+          Logger.debug(
+            'RingStorageSync: batch $batchNumber stalled for ${_inactivityTimeout.inSeconds}s',
+          );
+          completer.completeError(TimeoutException('Ring batch stalled'));
+        }
+      });
+    }
+
     await _notifyStream?.cancel();
+    _notifyStream = null;
+    _activeBatchCompleter = completer;
 
     _notifyStream = await connection.getBleStorageBytesListener(
       onStorageBytesReceived: (List<int> value) {
         if (completer.isCompleted) return;
         if (_isCancelled) {
-          if (!completer.isCompleted) completer.complete(false);
+          completer.complete(false);
           return;
         }
         if (value.isEmpty) return;
 
         final opcode = value[0];
         if (opcode == RingProtocol.notifyAck) {
-          // ACK from a CMD we didn't initiate here (e.g. CLEAR/STOP). Ignore.
+          // A non-zero ACK before READ_BEGIN/DATA means the firmware rejected
+          // CMD_RING_READ (e.g. SEQ_OUT_OF_RANGE, STORAGE_NOT_READY).
+          if (!firstDataReceived && value.length >= 2 && value[1] != 0) {
+            Logger.debug('RingStorageSync: batch $batchNumber CMD_RING_READ rejected (ack status=${value[1]})');
+            completer.complete(false);
+          }
           return;
         }
         if (opcode == RingProtocol.notifyInfo) {
@@ -452,27 +762,38 @@ class RingStorageSyncImpl implements RingStorageSync {
         if (opcode == RingProtocol.notifyReadBegin) {
           final begin = RingProtocol.parseReadBeginNotification(value);
           if (begin != null) {
+            batchStartSeq = begin.transferStartSeq;
+            beginPacketCount = begin.packetCount;
             Logger.debug(
-              'RingStorageSync: NOTIFY_READ_BEGIN start=${begin.transferStartSeq} count=${begin.packetCount}',
+              'RingStorageSync: batch $batchNumber NOTIFY_READ_BEGIN '
+              'start=${begin.transferStartSeq} count=${begin.packetCount}',
             );
             if (!firstDataReceived) {
               firstDataReceived = true;
               firstDataTimer?.cancel();
             }
+            resetInactivityTimer();
           }
           return;
         }
         if (opcode == RingProtocol.notifyDone) {
           final done = RingProtocol.parseDoneNotification(value);
+          if (!firstDataReceived) {
+            firstDataReceived = true;
+            firstDataTimer?.cancel();
+          }
+          inactivityTimer?.cancel();
           if (done == null) {
-            Logger.debug('RingStorageSync: NOTIFY_DONE truncated (${value.length} bytes)');
-            if (!completer.isCompleted) completer.complete(false);
+            Logger.debug('RingStorageSync: batch $batchNumber NOTIFY_DONE truncated (${value.length} bytes)');
+            completer.complete(false);
             return;
           }
           doneNextSeq = done.nextSeq;
           doneOk = done.isOk;
-          Logger.debug('RingStorageSync: NOTIFY_DONE status=${done.status} next_seq=$doneNextSeq');
-          if (!completer.isCompleted) completer.complete(true);
+          Logger.debug(
+            'RingStorageSync: batch $batchNumber NOTIFY_DONE status=${done.status} next_seq=$doneNextSeq',
+          );
+          completer.complete(true);
           return;
         }
         if (opcode != RingProtocol.notifyData) {
@@ -487,151 +808,85 @@ class RingStorageSyncImpl implements RingStorageSync {
           firstDataReceived = true;
           firstDataTimer?.cancel();
         }
+        resetInactivityTimer();
         reassembler.append(payload);
         _updateSpeed(payload.length);
 
-        for (final record in reassembler.drainRecords()) {
-          final ts = RingProtocol.readRecordTimestamp(record);
-
-          // Anchor timerStart on the first usable timestamp.
-          if (firstRecordTs == null) {
-            if (rtcValid && ts > 0) {
-              firstRecordTs = ts;
-              chunkTimerStart = ts;
-            } else {
-              // Fallback: now - estimated duration of the unread region.
-              final estSecs = wal.totalFrames ~/ (fps == 0 ? 1 : fps);
-              firstRecordTs = DateTime.now().millisecondsSinceEpoch ~/ 1000 - estSecs;
-              chunkTimerStart = firstRecordTs!;
-            }
+        final drained = reassembler.drainRecords();
+        if (drained.isNotEmpty) {
+          for (final record in drained) {
+            final ts = RingProtocol.readRecordTimestamp(record);
+            final audio = record.sublist(RingProtocol.timestampBytes);
+            final frames = RingProtocol.parseAudioPayload(audio);
+            records.add(_BufferedRingRecord(seq: batchStartSeq + records.length, timestamp: ts, frames: frames));
           }
-
-          final audio = record.sublist(RingProtocol.timestampBytes);
-          bytesData.addAll(RingProtocol.parseAudioPayload(audio));
-          recordsConsumed += 1;
-        }
-
-        // Throttled progress update.
-        final now = DateTime.now();
-        if (now.difference(lastProgressUpdate) >= progressInterval) {
-          lastProgressUpdate = now;
-          if (wal.storageTotalBytes > 0) {
-            final consumedBytes = recordsConsumed * RingProtocol.recordSize;
-            final pct = (consumedBytes / wal.storageTotalBytes).clamp(0.0, 1.0);
-            progress?.onWalSyncedProgress(
-              pct,
-              speedKBps: _currentSpeedKBps,
-              phase: SyncPhase.downloadingFromDevice,
-            );
-          }
-        }
-
-        // Flush full chunks as we go (data safety: even if BLE drops mid-stream,
-        // already-flushed chunks land in LocalWalSync and reach the cloud).
-        //
-        // Single in-flight flush at a time. flushChunks loops while bytesData
-        // has >= chunkFrames, so additional NOTIFY_DATA arriving during a flush
-        // are absorbed by the in-flight task's next iteration. Without this
-        // guard, two concurrent flush closures would both read chunkTimerStart
-        // before either updated it, producing overlapping timestamps in
-        // LocalWalSync. We hold the Future so the post-DONE final flush can
-        // await any flush still in flight before draining the tail.
-        if (inFlightFlush == null && bytesData.length >= chunkFrames) {
-          inFlightFlush = () async {
-            try {
-              await flushChunks(finalFlush: false);
-            } catch (_) {
-              if (!completer.isCompleted) completer.complete(false);
-            } finally {
-              inFlightFlush = null;
-            }
-          }();
+          onRecordsDrained(drained.length);
         }
       },
     );
 
     if (_notifyStream == null) {
+      _activeBatchCompleter = null;
       throw Exception('Failed to set up storage listener');
     }
     _notifyStream!.onDone(() {
       if (!completer.isCompleted) {
-        Logger.debug('RingStorageSync: BLE stream closed mid-transfer');
+        Logger.debug('RingStorageSync: batch $batchNumber BLE stream closed mid-transfer');
         completer.complete(false);
       }
     });
 
-    firstDataTimer = Timer(const Duration(seconds: 5), () {
+    firstDataTimer = Timer(_firstDataTimeout, () {
       if (!firstDataReceived && !completer.isCompleted) {
-        Logger.debug('RingStorageSync: no data within 5s');
+        batchTimedOut = true;
+        Logger.debug('RingStorageSync: batch $batchNumber no data within ${_firstDataTimeout.inSeconds}s');
         completer.completeError(TimeoutException('No data from device'));
       }
     });
 
-    // Kick off the read. No packet_count = stream everything from read_seq.
-    final readOk = await connection.readRingFromSeq(ringInfo.readSeq);
+    final readOk = await connection.readRingFromSeq(startSeq, packetCount: packetCount);
     if (!readOk) {
       firstDataTimer.cancel();
+      inactivityTimer?.cancel();
+      _activeBatchCompleter = null;
       await _notifyStream?.cancel();
       _notifyStream = null;
-      throw Exception('Failed to send CMD_RING_READ');
+      Logger.debug('RingStorageSync: batch $batchNumber failed to send CMD_RING_READ');
+      return null;
     }
 
     Logger.debug(
-      'RingStorageSync: reading from seq=${ringInfo.readSeq} (write=${ringInfo.writeSeq}, unread=${ringInfo.unreadPackets})',
+      'RingStorageSync: batch $batchNumber reading from seq=$startSeq (packetCount=$packetCount)',
     );
 
     bool reachedDone = false;
     try {
-      reachedDone = await completer.future.timeout(const Duration(minutes: 30));
+      reachedDone = await completer.future.timeout(batchTimeout);
     } on TimeoutException {
-      Logger.debug('RingStorageSync: overall transfer timeout (30m)');
+      batchTimedOut = true;
+      Logger.debug('RingStorageSync: batch $batchNumber transfer timeout (${batchTimeout.inSeconds}s)');
     } catch (e) {
-      Logger.debug('RingStorageSync: transfer error: $e');
+      Logger.debug('RingStorageSync: batch $batchNumber transfer error: $e');
     } finally {
       firstDataTimer.cancel();
-      if (_isCancelled) {
+      inactivityTimer?.cancel();
+      _activeBatchCompleter = null;
+      if (_isCancelled || batchTimedOut) {
         await _requestFirmwareStopSync();
       }
       await _notifyStream?.cancel();
       _notifyStream = null;
     }
 
-    // Wait for any flush still in flight from the streaming phase before
-    // draining the tail — otherwise the final flush could race the in-flight
-    // one on bytesData and chunkTimerStart.
-    final pendingFlush = inFlightFlush;
-    if (pendingFlush != null) {
-      try {
-        await pendingFlush;
-      } catch (e) {
-        Logger.debug('RingStorageSync: in-flight flush error during settle: $e');
-      }
-    }
-
-    // Flush whatever frames are buffered, even on partial failure — those frames
-    // are safe to upload to cloud regardless. ADVANCE is gated separately.
-    try {
-      await flushChunks(finalFlush: true);
-    } catch (e) {
-      Logger.debug('RingStorageSync: final flush error: $e');
-    }
-
-    final advancedOk = reachedDone && doneOk && !flushError && !_isCancelled && doneNextSeq != null;
-    if (advancedOk) {
-      final ok = await connection.advanceRing(doneNextSeq!);
-      Logger.debug('RingStorageSync: advance(seq=$doneNextSeq) -> $ok (records=$recordsConsumed)');
-      DebugLogManager.logEvent('ring_sync_advanced', {
-        'records': recordsConsumed,
-        'next_seq': doneNextSeq,
-        'advance_ok': ok,
-      });
-      return ok;
-    } else {
-      Logger.debug(
-        'RingStorageSync: skipping advance (reachedDone=$reachedDone doneOk=$doneOk flushError=$flushError cancelled=$_isCancelled records=$recordsConsumed)',
-      );
-      return false;
-    }
+    return _RingBatchResult(
+      reachedDone: reachedDone,
+      doneOk: doneOk,
+      batchStartSeq: batchStartSeq,
+      beginPacketCount: beginPacketCount,
+      doneNextSeq: doneNextSeq,
+      pendingBytes: reassembler.pendingBytes,
+      records: records,
+    );
   }
 
   /// Write opus frames to disk in WAL format: [frame_length_u32_le][frame_data]...
