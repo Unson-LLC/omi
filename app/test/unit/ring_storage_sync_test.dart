@@ -293,10 +293,9 @@ class _FakeRingConnection implements DeviceConnection {
 /// LocalWalSyncImpl.addExternalWal: a stale admittedGeneration is dropped
 /// silently (no throw), exactly like a logout / account switch.
 class _GenerationLocalSync implements LocalWalSync {
-  _GenerationLocalSync({this.generation = 7, this.onAdd});
+  _GenerationLocalSync({this.generation = 7});
 
   int generation;
-  final void Function(Wal wal, int callNumber)? onAdd;
 
   final List<Wal> wals = [];
   int addCalls = 0;
@@ -308,7 +307,6 @@ class _GenerationLocalSync implements LocalWalSync {
   @override
   Future<void> addExternalWal(Wal wal, {required int admittedGeneration}) async {
     addCalls++;
-    onAdd?.call(wal, addCalls);
     if (admittedGeneration != generation) {
       staleDrops++;
       return;
