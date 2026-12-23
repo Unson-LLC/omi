@@ -1094,15 +1094,29 @@ void main() {
       for (var i = 0; i < 120; i++) {
         await queue.enqueue(sessionId: 'long', sequence: i, bytes: Uint8List.fromList([i % 256]));
       }
-      final samples = <int>[];
-      for (var i = 0; i < 40; i++) {
-        final stopwatch = Stopwatch()..start();
-        await queue.markSessionActive('s$i');
-        samples.add(stopwatch.elapsedMicroseconds);
+      // The first saves pay for JIT compilation and creating manifest.json.tmp;
+      // they are not the steady-state cost this budget is about.
+      for (var i = 0; i < 5; i++) {
+        await queue.markSessionActive('warmup$i');
       }
-      samples.sort();
-      final p95 = samples[(samples.length * 0.95).ceil() - 1];
-      expect(p95, lessThanOrEqualTo(25000));
+      // Each save ends in an fsync. On a shared CI runner, other test files
+      // write to the same disk at the same time, and one stall of a few hundred
+      // milliseconds can cover several back-to-back samples of a single round.
+      // Measure five rounds and judge the median round, so one disturbed round
+      // cannot fail the test, while a save that is really slow fails every round.
+      final roundP95s = <int>[];
+      for (var round = 0; round < 5; round++) {
+        final samples = <int>[];
+        for (var i = 0; i < 40; i++) {
+          final stopwatch = Stopwatch()..start();
+          await queue.markSessionActive('r${round}s$i');
+          samples.add(stopwatch.elapsedMicroseconds);
+        }
+        samples.sort();
+        roundP95s.add(samples[(samples.length * 0.95).ceil() - 1]);
+      }
+      final medianRoundP95 = ([...roundP95s]..sort())[roundP95s.length ~/ 2];
+      expect(medianRoundP95, lessThanOrEqualTo(25000), reason: 'p95 per round (us): $roundP95s');
     });
   });
 }
