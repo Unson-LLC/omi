@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Fail-closed gate: a PR to the frozen Unson fork may change mobile code only.
 
-Allowed: everything under ``app/`` plus the fixed frozen-scope-gate files.
-Backend-related paths, anything outside the allowlist, and anything that
-cannot be judged (missing/unreadable input, empty diff, malformed paths) fail.
+A change set passes only if ALL files are under ``app/`` (mobile-only) OR ALL
+files are fixed frozen-scope-gate files (gate maintenance). Mixing gate files
+with ``app/`` or any other path fails (``gate-file-mixed-denied``). Backend
+paths, anything outside the allowlist, and anything that cannot be judged
+(missing/unreadable input, empty diff, malformed paths) fail closed.
+
+With ``--base <ref>`` the copy of this script on ``<ref>`` (if any) is also run
+against the same paths, so a PR cannot weaken the rules it is judged by.
 """
 from __future__ import annotations
 
@@ -12,6 +17,7 @@ import fnmatch
 import posixpath
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 GATE_FILES = frozenset(
@@ -20,6 +26,7 @@ GATE_FILES = frozenset(
         ".github/checks-manifest.yaml",
         ".github/scripts/check_omi_frozen_scope.py",
         ".github/scripts/test_check_omi_frozen_scope.py",
+        ".github/workflows/omi-frozen-mobile-scope-gate.yml",
     }
 )
 
@@ -93,7 +100,13 @@ def evaluate(paths: list[str]) -> tuple[bool, dict[str, list[str]], list[str]]:
         groups[cat].append(p)
         if cat == UNDETERMINED:
             notes.append(f"{p!r}: {why}")
-    ok = bool(paths) and not any(groups[k] for k in (BACKEND, OUT_OF_SCOPE, UNDETERMINED))
+    others = [k for k in (MOBILE_ONLY, BACKEND, OUT_OF_SCOPE, UNDETERMINED) if groups[k]]
+    mixed = bool(groups[GATE_MAINT]) and bool(others)
+    if mixed:
+        notes.append(
+            "gate-file-mixed-denied: gate files cannot be mixed with app/ or other paths in the same PR"
+        )
+    ok = bool(paths) and not mixed and not any(groups[k] for k in (BACKEND, OUT_OF_SCOPE, UNDETERMINED))
     return ok, groups, notes
 
 
@@ -118,18 +131,60 @@ def git_changed_files(base: str, head: str) -> list[str]:
     return sorted(line for line in out.split("\n") if line != "")
 
 
+BASE_SCRIPT = ".github/scripts/check_omi_frozen_scope.py"
+
+
+def base_recheck(base: str, paths: list[str]) -> tuple[bool, list[str]]:
+    """Run the base ref's copy of this script on ``paths``. Fail closed on any error."""
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8")
+    try:
+        if git("rev-parse", "--verify", f"{base}^{{commit}}").returncode != 0:
+            return False, [f"undetermined: base {base!r} is not a valid git commit"]
+        if git("cat-file", "-e", f"{base}:{BASE_SCRIPT}").returncode != 0:
+            return True, [
+                f"note: base-script-absent ({base}:{BASE_SCRIPT} not present on base); "
+                "evaluated with head script"
+            ]
+        shown = git("show", f"{base}:{BASE_SCRIPT}")
+        if shown.returncode != 0:
+            return False, [f"undetermined: git show {base}:{BASE_SCRIPT} failed: {shown.stderr.strip()}"]
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td) / "base_check_omi_frozen_scope.py"
+            listing = Path(td) / "changed.txt"
+            script.write_text(shown.stdout, encoding="utf-8")
+            listing.write_bytes("".join(p + "\n" for p in paths).encode("utf-8"))
+            proc = subprocess.run(
+                [sys.executable, str(script), "--no-base-recheck", "--changed-files", str(listing)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+    except (OSError, UnicodeError, ValueError) as exc:
+        return False, [f"undetermined: base recheck error: {exc}"]
+    lines = [f"{l}" for l in (proc.stdout + proc.stderr).splitlines()]
+    if proc.returncode != 0:
+        return False, ["base-script evaluation FAILED (exit %d)" % proc.returncode] + lines
+    return True, ["base-script evaluation passed"] + lines
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--changed-files", type=Path)
     ap.add_argument("--base", default="")
     ap.add_argument("--head", default="HEAD")
+    ap.add_argument("--no-base-recheck", action="store_true", help="internal: do not re-run base copy")
     args = ap.parse_args(argv)
     try:
         paths = read_changed_files(args.changed_files) if args.changed_files else git_changed_files(args.base, args.head)
     except ValueError as exc:
         print(f"FAIL: undetermined: {exc}")
         return 1
+    recheck_ok, recheck_lines = True, []
+    if args.base and not args.no_base_recheck:
+        recheck_ok, recheck_lines = base_recheck(args.base, paths)
+        for line in recheck_lines:
+            print(f"[base-recheck] {line}")
     ok, groups, notes = evaluate(paths)
+    ok = ok and recheck_ok
     print(f"{'PASS' if ok else 'FAIL'}: {len(paths)} changed file(s)")
     for cat, items in groups.items():
         if items:
@@ -141,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     if groups[BACKEND]:
         print("  reason: backend changes are not allowed on the frozen mobile-only fork")
     if not ok:
-        print("  fail-closed: only app/ and the fixed scope-gate files are allowed")
+        print("  fail-closed: allowed PRs are app/ only OR fixed scope-gate files only (no mixing)")
     return 0 if ok else 1
 
 

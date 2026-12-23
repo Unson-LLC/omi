@@ -5,7 +5,7 @@
 # push runs exclude only that category because no authoritative PR body is available.
 checks:
   - id: omi-frozen-mobile-scope-gate
-    command: ["python3", ".github/scripts/check_omi_frozen_scope.py", "--changed-files", "{changed_files}"]
+    command: ["python3", ".github/scripts/check_omi_frozen_scope.py", "--base", "{target_base}", "--changed-files", "{changed_files}"]
     triggers: ["all"]
     lanes: ["local", "ci"]
     reason: "frozen fork accepts mobile-only diffs (app/ plus the fixed scope-gate files); changes touching backend, non-mobile paths, or anything undeterminable fail closed"
