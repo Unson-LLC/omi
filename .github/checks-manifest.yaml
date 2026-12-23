@@ -4,6 +4,16 @@
 # Checks that consume PR metadata declare `requires_pr_body: true`; post-merge
 # push runs exclude only that category because no authoritative PR body is available.
 checks:
+  - id: omi-frozen-mobile-scope-gate
+    command: ["python3", ".github/scripts/check_omi_frozen_scope.py", "--changed-files", "{changed_files}"]
+    triggers: ["all"]
+    lanes: ["local", "ci"]
+    reason: "frozen fork accepts mobile-only diffs (app/ plus the fixed scope-gate files); changes touching backend, non-mobile paths, or anything undeterminable fail closed"
+  - id: omi-frozen-mobile-scope-gate-tests
+    command: ["python3", ".github/scripts/test_check_omi_frozen_scope.py"]
+    triggers: [".github/scripts/check_omi_frozen_scope.py", ".github/scripts/test_check_omi_frozen_scope.py", ".github/checks-manifest.yaml"]
+    lanes: ["local", "ci"]
+    reason: "regression tests keeping the frozen mobile scope gate fail-closed for backend, non-mobile, and undeterminable change sets"
   - id: hive-limit-coercion-tests
     command: ["python3", "plugins/omi-hive-app/test_limit_coercion.py"]
     triggers: ["plugins/omi-hive-app/**", ".github/checks-manifest.yaml"]
