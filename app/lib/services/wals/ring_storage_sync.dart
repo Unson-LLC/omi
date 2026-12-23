@@ -136,6 +136,12 @@ class RingStorageSyncImpl implements RingStorageSync {
   @visibleForTesting
   set testWals(List<Wal> wals) => _wals = wals;
 
+  @visibleForTesting
+  bool get testHasActiveBatchCompleter => _activeBatchCompleter != null;
+
+  @visibleForTesting
+  bool get testHasNotifyStream => _notifyStream != null;
+
   DeviceConnection? _testConnection;
 
   @visibleForTesting
@@ -461,7 +467,17 @@ class RingStorageSyncImpl implements RingStorageSync {
   /// Returns true iff the entire unread snapshot completed cleanly.
   Future<bool> _syncRing(Wal wal, {IWalSyncProgressListener? progress}) async {
     if (_device == null) return false;
-    final admittedGeneration = _localSync?.sessionGeneration ?? -1;
+    // Every persisted chunk must land in LocalWalSync before the ring may be
+    // advanced. Without a LocalWalSync the chunks would be written to disk but
+    // never indexed or uploaded, so refuse the whole pass up front (before any
+    // BLE read) and leave the ring untouched for a later sync.
+    final localSync = _localSync;
+    if (localSync == null) {
+      Logger.debug('RingStorageSync._syncRing: LocalWalSync not set; refusing sync without advancing');
+      DebugLogManager.logWarning('RingStorageSync: LocalWalSync not set, sync refused', {'device': _device?.id});
+      return false;
+    }
+    final admittedGeneration = localSync.sessionGeneration;
     final connection = await _ensureConnection(_device!.id);
     if (connection == null) throw Exception('Device not connected');
 
@@ -540,7 +556,7 @@ class RingStorageSyncImpl implements RingStorageSync {
       }
 
       final file = await _flushToDisk(wal, chunk, ts);
-      await _registerWithLocalSync(wal, file, ts, chunk.length, admittedGeneration);
+      await _registerWithLocalSync(localSync, wal, file, ts, chunk.length, admittedGeneration);
 
       final durationSecs = chunk.length ~/ effectiveFps;
       chunkTimerStart = ts + (durationSecs > 0 ? durationSecs : 1);
@@ -843,7 +859,23 @@ class RingStorageSyncImpl implements RingStorageSync {
       }
     });
 
-    final readOk = await connection.readRingFromSeq(startSeq, packetCount: packetCount);
+    bool readOk;
+    try {
+      readOk = await connection.readRingFromSeq(startSeq, packetCount: packetCount);
+    } catch (e) {
+      // Same teardown as a rejected CMD_RING_READ, so no timer can fire into a
+      // completer nobody awaits and the next batch/sync starts from a clean slate.
+      firstDataTimer.cancel();
+      inactivityTimer?.cancel();
+      if (!completer.isCompleted) {
+        completer.complete(false);
+      }
+      _activeBatchCompleter = null;
+      await _notifyStream?.cancel();
+      _notifyStream = null;
+      Logger.debug('RingStorageSync: batch $batchNumber CMD_RING_READ threw: $e');
+      rethrow;
+    }
     if (!readOk) {
       firstDataTimer.cancel();
       inactivityTimer?.cancel();
@@ -910,11 +942,17 @@ class RingStorageSyncImpl implements RingStorageSync {
     return file;
   }
 
+  /// Registers a flushed chunk with [localSync]. Throws when the registration
+  /// is refused so the caller treats the batch as failed and skips advance:
+  /// [LocalWalSync.addExternalWal] silently drops a WAL whose admitted session
+  /// generation is no longer current (logout / account switch).
   Future<void> _registerWithLocalSync(
-      Wal wal, File file, int timerStart, int frameCount, int admittedGeneration) async {
-    if (_localSync == null) {
-      Logger.debug('RingStorageSync: WARNING - LocalWalSync not available, chunk will not be uploaded');
-      return;
+      LocalWalSync localSync, Wal wal, File file, int timerStart, int frameCount, int admittedGeneration) async {
+    if (localSync.sessionGeneration != admittedGeneration) {
+      throw StateError(
+        'LocalWalSync session generation changed '
+        '(admitted=$admittedGeneration, current=${localSync.sessionGeneration}); chunk not registered',
+      );
     }
     final fps = wal.codec.getFramesPerSecond();
     final seconds = fps > 0 ? frameCount ~/ fps : 0;
@@ -935,7 +973,15 @@ class RingStorageSyncImpl implements RingStorageSync {
       originalStorage: WalStorage.sdcard,
     );
 
-    await _localSync!.addExternalWal(localWal, admittedGeneration: admittedGeneration);
+    await localSync.addExternalWal(localWal, admittedGeneration: admittedGeneration);
+    // A generation change while addExternalWal awaited its save may have
+    // dropped the WAL from the index; fail closed (retry re-reads, no loss).
+    if (localSync.sessionGeneration != admittedGeneration) {
+      throw StateError(
+        'LocalWalSync session generation changed during registration '
+        '(admitted=$admittedGeneration, current=${localSync.sessionGeneration})',
+      );
+    }
     Logger.debug('RingStorageSync: registered chunk (ts=$timerStart, ${seconds}s, $frameCount frames)');
   }
 }

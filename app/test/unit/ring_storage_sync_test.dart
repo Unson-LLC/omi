@@ -289,6 +289,62 @@ class _FakeRingConnection implements DeviceConnection {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+/// LocalWalSync fake whose session generation can change mid-sync, mirroring
+/// LocalWalSyncImpl.addExternalWal: a stale admittedGeneration is dropped
+/// silently (no throw), exactly like a logout / account switch.
+class _GenerationLocalSync implements LocalWalSync {
+  _GenerationLocalSync({this.generation = 7});
+
+  int generation;
+
+  final List<Wal> wals = [];
+  int addCalls = 0;
+  int staleDrops = 0;
+
+  @override
+  int get sessionGeneration => generation;
+
+  @override
+  Future<void> addExternalWal(Wal wal, {required int admittedGeneration}) async {
+    addCalls++;
+    if (admittedGeneration != generation) {
+      staleDrops++;
+      return;
+    }
+    if (wals.any((existing) => existing.id == wal.id)) return;
+    wals.add(wal);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Ring connection whose readRingFromSeq throws (e.g. a GATT write error) for
+/// the first [throwCount] calls, then behaves like the default fake.
+class _ThrowingReadConnection extends _FakeRingConnection {
+  _ThrowingReadConnection({
+    required super.readSeq,
+    required super.recordsBySeq,
+    required this.throwCount,
+  });
+
+  int throwCount;
+  int thrownCalls = 0;
+  StreamController<List<int>>? controllerAtThrow;
+
+  @override
+  Future<bool> readRingFromSeq(int startSeq, {int? packetCount}) async {
+    if (throwCount > 0) {
+      throwCount--;
+      thrownCalls++;
+      readCalls.add(_ReadCall(startSeq, packetCount));
+      controllerAtThrow = _activeController;
+      throw Exception('Simulated GATT write failure');
+    }
+    return super.readRingFromSeq(startSeq, packetCount: packetCount);
+  }
+}
+
 final _device = BtDevice(id: 'omi-ring-1', name: 'Omi', type: DeviceType.omi, rssi: -45);
 
 Map<int, Uint8List> _makeRecords({
@@ -929,6 +985,136 @@ void main() {
       expect(connection.advanceCalls, isEmpty);
       expect(local.wals, isEmpty);
       expect(wal.status, WalStatus.miss);
+    });
+  });
+
+  group('RingStorageSyncImpl registration refusal and read exception (omi #19 P2-1 / P2-3)', () {
+    test('P2-1: missing LocalWalSync refuses sync before any read or advance, then retry succeeds', () async {
+      const startSeq = 1000;
+      const totalRecords = 10;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+
+      final connection = _FakeRingConnection(readSeq: startSeq, recordsBySeq: records);
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: 5)
+        ..setDevice(_device)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      // No setLocalSync(): chunks could never be indexed/uploaded.
+      await sync.syncAll();
+
+      expect(connection.readCalls, isEmpty);
+      expect(connection.advanceCalls, isEmpty);
+      expect(connection.readSeq, startSeq);
+      expect(wal.status, WalStatus.miss);
+      expect(tempDir.listSync(), isEmpty, reason: 'no orphan WAL file may be written');
+
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      sync.setLocalSync(local);
+      await sync.syncAll();
+
+      expect(connection.advanceCalls, [1005, 1010]);
+      expect(connection.readSeq, 1010);
+      expect(local.wals, hasLength(2));
+      expect(wal.status, WalStatus.synced);
+    });
+
+    test('P2-1: session generation change rejects registration and skips advance for that batch', () async {
+      const startSeq = 1100;
+      const totalRecords = 20;
+      const batchSize = 10;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+
+      late _FakeRingConnection connection;
+      final local = _GenerationLocalSync(generation: 7);
+      connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        onEvent: (event) {
+          // Logout / account switch while batch 2 is being read.
+          if (event == 'read:1110:10' && local.generation == 7) {
+            local.generation = 8;
+          }
+        },
+      );
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: batchSize)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+
+      // Batch 1 registered under generation 7 and advanced; batch 2 was refused
+      // and must NOT advance (its chunk is not in the WAL index).
+      expect(connection.advanceCalls, [1110]);
+      expect(connection.readSeq, 1110);
+      expect(local.wals, hasLength(1));
+      expect(local.staleDrops, 0, reason: 'stale registration is rejected before LocalWalSync drops it silently');
+      expect(wal.status, WalStatus.miss);
+      expect(sync.isSyncing, isFalse);
+
+      // The next sync admits the new generation and resumes from seq 1110.
+      await sync.syncAll();
+
+      expect(connection.readCalls.last.startSeq, 1110);
+      expect(connection.advanceCalls, [1110, 1120]);
+      expect(connection.readSeq, 1120);
+      expect(local.wals, hasLength(2));
+      expect(wal.status, WalStatus.synced);
+    });
+
+    test('P2-3: readRingFromSeq exception cleans up timers, subscription and completer; retry succeeds', () async {
+      const startSeq = 1200;
+      const totalRecords = 10;
+      const firstDataTimeout = Duration(milliseconds: 50);
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      final connection = _ThrowingReadConnection(readSeq: startSeq, recordsBySeq: records, throwCount: 1);
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(
+        _RecordingListener(),
+        batchPacketCount: 5,
+        firstDataTimeout: firstDataTimeout,
+        inactivityTimeout: const Duration(milliseconds: 50),
+      );
+      sync
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+
+      expect(connection.thrownCalls, 1);
+      expect(connection.advanceCalls, isEmpty);
+      expect(wal.status, WalStatus.miss);
+      expect(sync.isSyncing, isFalse);
+      expect(sync.testHasActiveBatchCompleter, isFalse);
+      expect(sync.testHasNotifyStream, isFalse);
+      expect(connection.controllerAtThrow, isNotNull);
+      expect(connection.controllerAtThrow!.hasListener, isFalse, reason: 'notify subscription must be cancelled');
+
+      // Outlive firstDataTimeout: a leaked timer would completeError into a
+      // completer nobody awaits and surface as an uncaught async error.
+      await Future<void>.delayed(firstDataTimeout * 4);
+
+      await sync.syncAll();
+
+      expect(connection.readCalls.map((c) => [c.startSeq, c.packetCount]).toList(), [
+        [1200, 5],
+        [1200, 5],
+        [1205, 5],
+      ]);
+      expect(connection.advanceCalls, [1205, 1210]);
+      expect(connection.readSeq, 1210);
+      expect(local.wals, hasLength(2));
+      expect(wal.status, WalStatus.synced);
+      expect(sync.testHasActiveBatchCompleter, isFalse);
+      expect(sync.testHasNotifyStream, isFalse);
     });
   });
 }
