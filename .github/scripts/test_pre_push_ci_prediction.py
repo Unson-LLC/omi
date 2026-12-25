@@ -17,6 +17,7 @@ from pre_push_ci_prediction import (  # noqa: E402
     DESKTOP_FLOW_LINT_INPUTS,
     DESKTOP_RELEASE_PATHSPECS,
     LOCAL_CHECK_ORDER,
+    VERIFY_SKILL_APP_DART_INPUTS,
     github_outputs,
     resolve_impact,
     select_checks,
@@ -476,6 +477,37 @@ class PrePushCiPredictionTests(unittest.TestCase):
                 self.assertTrue(plan.includes("desktop-swift-tests"))
                 self.assertTrue(plan.includes("desktop-swift-release-compile"))
                 self.assertTrue(plan.includes("desktop-swift-release-test-compile"))
+
+    def test_verify_skill_and_selector_inputs_select_app_analysis_tests(self) -> None:
+        expected = {
+            ".github/scripts/verify_skill_status.py",
+            ".github/scripts/test_verify_skill_status.py",
+            ".github/workflows/verify-skill.yml",
+            "scripts/pre_push_ci_prediction.py",
+        }
+        self.assertEqual(VERIFY_SKILL_APP_DART_INPUTS, expected)
+        for path in sorted(expected):
+            with self.subTest(path=path):
+                plan = self.plan([path], event="pull_request")
+                self.assertTrue(plan.includes("app-analysis-tests"), path)
+                self.assertEqual(github_outputs(plan)["has_app_dart"], "true", path)
+                if path != "scripts/pre_push_ci_prediction.py":
+                    self.assertFalse(plan.includes("app-ios-compile"), path)
+                    self.assertFalse(plan.includes("flutter-codegen"), path)
+                    self.assertFalse(plan.includes("desktop-swift-tests"), path)
+
+    def test_unrelated_files_do_not_select_app_analysis_tests(self) -> None:
+        for path in (
+            "README.md",
+            "docs/README.md",
+            "scripts/changed-files",
+            ".github/scripts/check_diff_hygiene.py",
+            "backend/routers/auth.py",
+        ):
+            with self.subTest(path=path):
+                plan = self.plan([path], event="pull_request")
+                self.assertFalse(plan.includes("app-analysis-tests"), path)
+                self.assertEqual(github_outputs(plan)["has_app_dart"], "false", path)
 
 
 if __name__ == "__main__":
