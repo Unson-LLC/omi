@@ -400,6 +400,7 @@ Map<int, Uint8List> _makeRecords({
   required int count,
   required int framesPerRecord,
   int frameLength = 20,
+  int timestampStep = 1,
 }) {
   const baseTimestamp = 1700000000;
   final map = <int, Uint8List>{};
@@ -413,7 +414,7 @@ Map<int, Uint8List> _makeRecords({
       frame[2] = f & 0xFF;
       return frame;
     });
-    map[seq] = _buildRingRecord(timestamp: baseTimestamp + i, frames: frames);
+    map[seq] = _buildRingRecord(timestamp: baseTimestamp + i * timestampStep, frames: frames);
   }
   return map;
 }
@@ -1402,6 +1403,79 @@ void main() {
       expect(sync.isSyncing, isFalse);
       expect(sync.testHasActiveBatchCompleter, isFalse);
       expect(sync.testHasNotifyStream, isFalse);
+    });
+  });
+
+  group('RingStorageSyncImpl sub-second interruption keeps new audio of the same second (omi #23 review)', () {
+    // All records share one second-resolution timestamp (5 frames = 50ms each at 100fps),
+    // so every WAL of this ring starts at the same timerStart => the same WAL id.
+    List<String> tagsOf(Iterable<Wal> wals) => [
+          for (final w in wals)
+            for (final f in _decodeWalFile(File('${tempDir.path}/${w.filePath}'))) '${(f[0] << 8) | f[1]}:${f[2]}',
+        ];
+    List<String> expected(int from, int toExclusive) => [
+          for (int seq = from; seq < toExclusive; seq++)
+            for (int f = 0; f < 5; f++) '$seq:$f',
+        ];
+    List<String> sorted(List<String> tags) => List<String>.of(tags)..sort();
+
+    Future<void> run({required bool autoAdvance, required int firstSendRecords}) async {
+      const startSeq = 200;
+      const total = 20;
+      final records = _makeRecords(startSeq: startSeq, count: total, framesPerRecord: 5, timestampStep: 0);
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      late _FakeRingConnection connection;
+      bool interrupt = true;
+      connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        firmwareAutoAdvance: autoAdvance,
+        batchDriver: (batchIndex, seq, packetCount, controller) async {
+          if (interrupt) {
+            interrupt = false;
+            await connection.streamPartial(seq, packetCount!, firstSendRecords, controller);
+            connection.autoAdvanceToSent();
+            await controller.close();
+            return;
+          }
+          await connection._streamDefaultBatch(seq, packetCount, controller);
+        },
+      );
+      final wal = _makeRingWal(unreadPackets: total);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: 10)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+      expect(connection.advanceCalls, isEmpty);
+      expect(tagsOf(local.wals), expected(startSeq, startSeq + firstSendRecords));
+      final firstSessionFiles = {for (final w in local.wals) w.id: File('${tempDir.path}/${w.filePath}').readAsBytesSync()};
+
+      await sync.syncAll();
+      expect(connection.outOfRangeRejects, 0);
+      expect(wal.status, WalStatus.synced);
+      // Every frame exactly once: no frame of the continuation dropped, none duplicated.
+      expect(sorted(tagsOf(local.wals)), sorted(expected(startSeq, startSeq + total)));
+      // Files registered by the interrupted session are never overwritten.
+      for (final e in firstSessionFiles.entries) {
+        final w = local.wals.firstWhere((w) => w.id == e.key);
+        expect(File('${tempDir.path}/${w.filePath}').readAsBytesSync(), e.value);
+      }
+      expect(local.duplicateSkips, 0);
+    }
+
+    test('auto-advance: 1 record (<1s) received, continuation of the same second keeps its head', () async {
+      await run(autoAdvance: true, firstSendRecords: 1);
+    });
+
+    test('auto-advance: 9 records (<1s) received, continuation of the same second keeps its head', () async {
+      await run(autoAdvance: true, firstSendRecords: 9);
+    });
+
+    test('no auto-advance: same sub-second range is re-sent and only the new tail is added', () async {
+      await run(autoAdvance: false, firstSendRecords: 1);
     });
   });
 }
