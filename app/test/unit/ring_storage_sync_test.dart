@@ -92,6 +92,9 @@ class _FakeLocalSync implements LocalWalSync {
   }
 
   @override
+  Future<List<Wal>> getAllWals() async => List<Wal>.from(wals);
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
@@ -167,6 +170,7 @@ class _FakeRingConnection implements DeviceConnection {
     this.batchDriver,
     this.advanceHandler,
     this.onEvent,
+    this.firmwareAutoAdvance = false,
   }) : writeSeq = readSeq + recordsBySeq.length;
 
   int readSeq;
@@ -176,6 +180,15 @@ class _FakeRingConnection implements DeviceConnection {
   final _BatchDriver? batchDriver;
   final Future<bool> Function(int newReadSeq, int advanceCall)? advanceHandler;
   final void Function(String event)? onEvent;
+
+  /// Models firmware storage.c (27492ba70f): the device moves its own read
+  /// position to the last BLE-sent record every 2s while streaming and on
+  /// disconnect, and then rejects any re-read of that range with
+  /// SEQ_OUT_OF_RANGE (ACK status 10). Tests call [autoAdvanceToSent] where the
+  /// real device's 2s tick / disconnect handler would run.
+  final bool firmwareAutoAdvance;
+  int sentSeq = 0;
+  int outOfRangeRejects = 0;
 
   final List<_ReadCall> readCalls = [];
   final List<int> advanceCalls = [];
@@ -222,6 +235,13 @@ class _FakeRingConnection implements DeviceConnection {
     onEvent?.call('read:$startSeq:${packetCount ?? "all"}');
 
     final controller = _activeController!;
+    if (firmwareAutoAdvance && startSeq < readSeq) {
+      outOfRangeRejects++;
+      unawaited(Future<void>.delayed(Duration.zero).then((_) {
+        if (!controller.isClosed) controller.add(Uint8List.fromList([RingProtocol.notifyAck, 10]));
+      }));
+      return true;
+    }
     final driver = batchDriver;
     if (driver != null) {
       unawaited(driver(batchIndex, startSeq, packetCount, controller));
@@ -253,9 +273,33 @@ class _FakeRingConnection implements DeviceConnection {
       await Future<void>.delayed(Duration.zero);
     }
 
+    sentSeq = startSeq + count;
     if (!controller.isClosed) {
       controller.add(_encodeDone(0, startSeq + count));
     }
+  }
+
+  /// Streams READ_BEGIN plus the first [sendRecords] records of a batch (no
+  /// DONE), as if the link dropped / stalled / was cancelled afterwards.
+  Future<void> streamPartial(int startSeq, int packetCount, int sendRecords, StreamController<List<int>> c) async {
+    await Future<void>.delayed(Duration.zero);
+    c.add(_encodeReadBegin(startSeq, packetCount));
+    final raw = BytesBuilder(copy: false);
+    for (int i = 0; i < sendRecords; i++) {
+      raw.add(recordsBySeq[startSeq + i]!);
+    }
+    final bytes = raw.takeBytes();
+    for (int o = 0; o < bytes.length; o += bleChunkSize) {
+      final end = (o + bleChunkSize < bytes.length) ? o + bleChunkSize : bytes.length;
+      c.add(_encodeDataChunk(bytes.sublist(o, end)));
+      await Future<void>.delayed(Duration.zero);
+    }
+    sentSeq = startSeq + sendRecords;
+  }
+
+  /// The firmware's own read-position advance (2s tick or disconnect).
+  void autoAdvanceToSent() {
+    if (firmwareAutoAdvance && sentSeq > readSeq) readSeq = sentSeq;
   }
 
   @override
@@ -281,6 +325,7 @@ class _FakeRingConnection implements DeviceConnection {
   @override
   Future<bool> stopStorageSync() async {
     stopCalls++;
+    autoAdvanceToSent();
     onEvent?.call('stop');
     return true;
   }
@@ -314,6 +359,9 @@ class _GenerationLocalSync implements LocalWalSync {
     if (wals.any((existing) => existing.id == wal.id)) return;
     wals.add(wal);
   }
+
+  @override
+  Future<List<Wal>> getAllWals() async => List<Wal>.from(wals);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -352,6 +400,7 @@ Map<int, Uint8List> _makeRecords({
   required int count,
   required int framesPerRecord,
   int frameLength = 20,
+  int timestampStep = 1,
 }) {
   const baseTimestamp = 1700000000;
   final map = <int, Uint8List>{};
@@ -365,7 +414,7 @@ Map<int, Uint8List> _makeRecords({
       frame[2] = f & 0xFF;
       return frame;
     });
-    map[seq] = _buildRingRecord(timestamp: baseTimestamp + i, frames: frames);
+    map[seq] = _buildRingRecord(timestamp: baseTimestamp + i * timestampStep, frames: frames);
   }
   return map;
 }
@@ -656,7 +705,8 @@ void main() {
       expect(connection.advanceCalls, [210]);
       expect(connection.readSeq, 210);
       expect(connection.stopCalls, greaterThanOrEqualTo(1));
-      expect(local.wals, hasLength(1));
+      // Batch 1 plus the one complete record batch 2 delivered before the interruption.
+      expect(local.wals, hasLength(2));
       expect(wal.status, WalStatus.miss);
     });
 
@@ -695,7 +745,8 @@ void main() {
 
       expect(connection.advanceCalls, [310]);
       expect(connection.readSeq, 310);
-      expect(local.wals, hasLength(1));
+      // Batch 1 plus the one complete record batch 2 delivered before the interruption.
+      expect(local.wals, hasLength(2));
       expect(wal.status, WalStatus.miss);
     });
 
@@ -734,7 +785,8 @@ void main() {
 
       expect(connection.advanceCalls, [360]);
       expect(connection.readSeq, 360);
-      expect(local.wals, hasLength(1));
+      // Batch 1 plus the one complete record batch 2 delivered before the interruption.
+      expect(local.wals, hasLength(2));
       expect(wal.status, WalStatus.miss);
     });
 
@@ -780,7 +832,8 @@ void main() {
       expect(connection.advanceCalls, [390]);
       expect(connection.readSeq, 390);
       expect(connection.stopCalls, greaterThanOrEqualTo(1));
-      expect(local.wals, hasLength(1));
+      // Batch 1 plus the one complete record batch 2 delivered before the interruption.
+      expect(local.wals, hasLength(2));
       expect(wal.status, WalStatus.miss);
     });
 
@@ -844,7 +897,9 @@ void main() {
 
       // Second attempt: re-reads batch 1, LocalWalSync deduplicates by Wal.id, advances both batches.
       await sync.syncAll();
-      expect(local.duplicateSkips, 1);
+      // The re-received chunk is recognised by the app (getAllWals) before LocalWalSync is asked again.
+      expect(local.duplicateSkips, 0);
+      expect(local.addCalls, 2);
       expect(local.wals, hasLength(2));
       expect(connection.advanceCalls, [610, 610, 620]);
       expect(connection.readSeq, 620);
@@ -948,7 +1003,9 @@ void main() {
       await sync.syncAll();
 
       expect(connection.advanceCalls, isEmpty);
-      expect(local.wals, isEmpty);
+      // The 4 complete records are kept; the trailing 100 bytes are not a record.
+      expect(local.wals, hasLength(1));
+      expect(local.wals.single.totalFrames, 20);
       expect(wal.status, WalStatus.miss);
     });
 
@@ -1115,6 +1172,312 @@ void main() {
       expect(wal.status, WalStatus.synced);
       expect(sync.testHasActiveBatchCompleter, isFalse);
       expect(sync.testHasNotifyStream, isFalse);
+    });
+  });
+
+  group('RingStorageSyncImpl interrupted batch keeps received records (firmware auto-advance)', () {
+    // Every frame carries (seq, frameIndex) in its first 3 bytes (see _makeRecords).
+    List<String> frameTags(Iterable<Wal> wals) {
+      final tags = <String>[];
+      for (final w in wals) {
+        for (final f in _decodeWalFile(File('${tempDir.path}/${w.filePath}'))) {
+          tags.add('${(f[0] << 8) | f[1]}:${f[2]}');
+        }
+      }
+      return tags;
+    }
+
+    List<String> expectedTags(int fromSeq, int toSeqExclusive) => [
+          for (int seq = fromSeq; seq < toSeqExclusive; seq++)
+            for (int f = 0; f < 5; f++) '$seq:$f',
+        ];
+
+    // Batch 1 completes normally (advance 1 -> 210). Batch 2 delivers 6 complete
+    // records, the device auto-advances to its sent position, then the link ends
+    // in the given way. The 6 records are readable from nowhere but the phone.
+    Future<void> runInterrupted(String mode) async {
+      const startSeq = 200;
+      const totalRecords = 20;
+      const batchSize = 10;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      late RingStorageSyncImpl sync;
+      late _FakeRingConnection connection;
+      connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        firmwareAutoAdvance: true,
+        batchDriver: (batchIndex, seq, packetCount, controller) async {
+          if (batchIndex == 1) {
+            await connection._streamDefaultBatch(seq, packetCount, controller);
+            return;
+          }
+          if (batchIndex > 2) {
+            await connection._streamDefaultBatch(seq, packetCount, controller);
+            return;
+          }
+          await connection.streamPartial(seq, packetCount!, 6, controller);
+          connection.autoAdvanceToSent(); // firmware 2s tick / disconnect handler
+          if (mode == 'disconnect') {
+            await controller.close();
+          } else if (mode == 'cancel') {
+            sync.cancelSync();
+          } // 'timeout': stay silent until the inactivity timer fires
+        },
+      );
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      sync = RingStorageSyncImpl(
+        _RecordingListener(),
+        batchPacketCount: batchSize,
+        inactivityTimeout: const Duration(milliseconds: 80),
+        batchTimeout: const Duration(seconds: 10),
+      );
+      sync
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll().timeout(const Duration(seconds: 3));
+
+      // Safety invariant of #19 is unchanged: the interrupted batch is not advanced by the app.
+      expect(connection.advanceCalls, [210]);
+      // The firmware moved itself past the 6 received records, so they cannot be re-read.
+      expect(connection.readSeq, 216);
+      expect(wal.status, WalStatus.miss);
+      expect(sync.isSyncing, isFalse);
+      expect(sync.testHasActiveBatchCompleter, isFalse);
+      expect(sync.testHasNotifyStream, isFalse);
+
+      // Data-loss check: the 6 received records must be saved and registered now.
+      expect(frameTags(local.wals), expectedTags(200, 216),
+          reason: 'records 210..215 were received, never re-readable');
+
+      // Next session resumes from the firmware position and ends up with every record exactly once.
+      await sync.syncAll();
+      expect(connection.outOfRangeRejects, 0);
+      expect(connection.readCalls.last.startSeq, 216);
+      expect(wal.status, WalStatus.synced);
+      expect(frameTags(local.wals), expectedTags(200, 220));
+    }
+
+    test('mid-batch disconnect: received complete records are saved and registered, not advanced', () async {
+      await runInterrupted('disconnect');
+    });
+
+    test('mid-batch inactivity timeout: received complete records are saved and registered, not advanced', () async {
+      await runInterrupted('timeout');
+    });
+
+    test('mid-batch cancel: received complete records are saved and registered, not advanced', () async {
+      await runInterrupted('cancel');
+    });
+
+    test('firmware fake rejects re-read of the auto-advanced range with SEQ_OUT_OF_RANGE', () async {
+      final records = _makeRecords(startSeq: 0, count: 10, framesPerRecord: 5);
+      final connection = _FakeRingConnection(readSeq: 0, recordsBySeq: records, firmwareAutoAdvance: true);
+      final acks = <List<int>>[];
+      await connection.getBleStorageBytesListener(onStorageBytesReceived: acks.add);
+      connection.sentSeq = 4;
+      connection.autoAdvanceToSent();
+      expect(connection.readSeq, 4);
+      await connection.readRingFromSeq(0, packetCount: 10);
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      expect(connection.outOfRangeRejects, 1);
+      expect(acks, [
+        [RingProtocol.notifyAck, 10],
+      ]);
+    });
+
+    test('non-auto-advance device: re-received range replaces nothing, drops nothing, duplicates nothing', () async {
+      const startSeq = 200;
+      const totalRecords = 20;
+      const batchSize = 10;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      late _FakeRingConnection connection;
+      bool interrupt = true;
+      connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        batchDriver: (batchIndex, seq, packetCount, controller) async {
+          if (interrupt && seq == 210) {
+            await connection.streamPartial(seq, packetCount!, 6, controller);
+            await controller.close();
+            return;
+          }
+          await connection._streamDefaultBatch(seq, packetCount, controller);
+        },
+      );
+      final wal = _makeRingWal(unreadPackets: totalRecords);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: batchSize)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+      expect(connection.advanceCalls, [210]);
+      expect(connection.readSeq, 210, reason: 'device does not auto-advance, so the range is re-sent');
+      expect(frameTags(local.wals), expectedTags(200, 216));
+      final shortWal = local.wals.last;
+      final shortFile = File('${tempDir.path}/${shortWal.filePath}');
+      final shortBytes = shortFile.readAsBytesSync();
+
+      interrupt = false;
+      await sync.syncAll();
+
+      expect(connection.readCalls.last.startSeq, 210);
+      expect(connection.advanceCalls, [210, 220]);
+      expect(wal.status, WalStatus.synced);
+      // Same first-record timestamp => same WAL id as the short WAL. The short
+      // WAL's file/index entry is kept intact and only the new tail is added.
+      expect(local.wals.where((w) => w.id == shortWal.id), hasLength(1));
+      expect(shortFile.readAsBytesSync(), shortBytes, reason: 'short WAL file must not be overwritten');
+      expect(frameTags(local.wals), expectedTags(200, 220), reason: 'no loss, no duplicate frames');
+      expect(local.duplicateSkips, 0);
+    });
+
+    test('identical short re-receive after a second interruption adds nothing', () async {
+      const startSeq = 200;
+      const totalRecords = 20;
+      final records = _makeRecords(startSeq: startSeq, count: totalRecords, framesPerRecord: 5);
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      late _FakeRingConnection connection;
+      connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        batchDriver: (batchIndex, seq, packetCount, controller) async {
+          if (seq == 210) {
+            await connection.streamPartial(seq, packetCount!, 6, controller);
+            await controller.close();
+            return;
+          }
+          await connection._streamDefaultBatch(seq, packetCount, controller);
+        },
+      );
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: 10)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [_makeRingWal(unreadPackets: totalRecords)];
+
+      await sync.syncAll();
+      final afterFirst = local.wals.length;
+      await sync.syncAll();
+      expect(local.wals.length, afterFirst);
+      expect(frameTags(local.wals), expectedTags(200, 216));
+    });
+
+    test('#20 safety: partial save refused by a session change is not indexed and does not advance', () async {
+      const startSeq = 200;
+      final records = _makeRecords(startSeq: startSeq, count: 20, framesPerRecord: 5);
+      late _FakeRingConnection connection;
+      final local = _GenerationLocalSync(generation: 7);
+      connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        batchDriver: (batchIndex, seq, packetCount, controller) async {
+          if (seq == 210) {
+            await connection.streamPartial(seq, packetCount!, 6, controller);
+            local.generation = 8; // logout while the link drops
+            await controller.close();
+            return;
+          }
+          await connection._streamDefaultBatch(seq, packetCount, controller);
+        },
+      );
+      final wal = _makeRingWal(unreadPackets: 20);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: 10)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+
+      expect(connection.advanceCalls, [210]);
+      expect(local.wals, hasLength(1), reason: 'refused partial chunk must not enter the index');
+      expect(local.staleDrops, 0);
+      expect(wal.status, WalStatus.miss);
+      expect(sync.isSyncing, isFalse);
+      expect(sync.testHasActiveBatchCompleter, isFalse);
+      expect(sync.testHasNotifyStream, isFalse);
+    });
+  });
+
+  group('RingStorageSyncImpl sub-second interruption keeps new audio of the same second (omi #23 review)', () {
+    // All records share one second-resolution timestamp (5 frames = 50ms each at 100fps),
+    // so every WAL of this ring starts at the same timerStart => the same WAL id.
+    List<String> tagsOf(Iterable<Wal> wals) => [
+          for (final w in wals)
+            for (final f in _decodeWalFile(File('${tempDir.path}/${w.filePath}'))) '${(f[0] << 8) | f[1]}:${f[2]}',
+        ];
+    List<String> expected(int from, int toExclusive) => [
+          for (int seq = from; seq < toExclusive; seq++)
+            for (int f = 0; f < 5; f++) '$seq:$f',
+        ];
+    List<String> sorted(List<String> tags) => List<String>.of(tags)..sort();
+
+    Future<void> run({required bool autoAdvance, required int firstSendRecords}) async {
+      const startSeq = 200;
+      const total = 20;
+      final records = _makeRecords(startSeq: startSeq, count: total, framesPerRecord: 5, timestampStep: 0);
+      final local = _FakeLocalSync(tempDirPath: tempDir.path);
+      late _FakeRingConnection connection;
+      bool interrupt = true;
+      connection = _FakeRingConnection(
+        readSeq: startSeq,
+        recordsBySeq: records,
+        firmwareAutoAdvance: autoAdvance,
+        batchDriver: (batchIndex, seq, packetCount, controller) async {
+          if (interrupt) {
+            interrupt = false;
+            await connection.streamPartial(seq, packetCount!, firstSendRecords, controller);
+            connection.autoAdvanceToSent();
+            await controller.close();
+            return;
+          }
+          await connection._streamDefaultBatch(seq, packetCount, controller);
+        },
+      );
+      final wal = _makeRingWal(unreadPackets: total);
+      final sync = RingStorageSyncImpl(_RecordingListener(), batchPacketCount: 10)
+        ..setDevice(_device)
+        ..setLocalSync(local)
+        ..testConnection = connection
+        ..testWals = [wal];
+
+      await sync.syncAll();
+      expect(connection.advanceCalls, isEmpty);
+      expect(tagsOf(local.wals), expected(startSeq, startSeq + firstSendRecords));
+      final firstSessionFiles = {
+        for (final w in local.wals) w.id: File('${tempDir.path}/${w.filePath}').readAsBytesSync(),
+      };
+
+      await sync.syncAll();
+      expect(connection.outOfRangeRejects, 0);
+      expect(wal.status, WalStatus.synced);
+      // Every frame exactly once: no frame of the continuation dropped, none duplicated.
+      expect(sorted(tagsOf(local.wals)), sorted(expected(startSeq, startSeq + total)));
+      // Files registered by the interrupted session are never overwritten.
+      for (final e in firstSessionFiles.entries) {
+        final w = local.wals.firstWhere((w) => w.id == e.key);
+        expect(File('${tempDir.path}/${w.filePath}').readAsBytesSync(), e.value);
+      }
+      expect(local.duplicateSkips, 0);
+    }
+
+    test('auto-advance: 1 record (<1s) received, continuation of the same second keeps its head', () async {
+      await run(autoAdvance: true, firstSendRecords: 1);
+    });
+
+    test('auto-advance: 9 records (<1s) received, continuation of the same second keeps its head', () async {
+      await run(autoAdvance: true, firstSendRecords: 9);
+    });
+
+    test('no auto-advance: same sub-second range is re-sent and only the new tail is added', () async {
+      await run(autoAdvance: false, firstSendRecords: 1);
     });
   });
 }

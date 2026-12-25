@@ -68,7 +68,9 @@ class _RingBatchResult {
 /// LocalWalSync without error, and the sync was not cancelled. On any failure
 /// (cancel, BLE drop, timeout, NOTIFY_DONE error status, truncated stream, or
 /// flush error), the failed batch is NOT advanced while prior completed batches
-/// keep their committed progress for the next sync session.
+/// keep their committed progress for the next sync session. The complete
+/// records an interrupted batch did receive are still saved and registered
+/// (never advanced), because firmware auto-advances past sent data.
 class RingStorageSyncImpl implements RingStorageSync {
   /// Default packets requested per CMD_RING_READ batch.
   ///
@@ -555,8 +557,46 @@ class RingStorageSyncImpl implements RingStorageSync {
         ts = (rtcValid && firstTs != null && firstTs > currentTs) ? firstTs : currentTs;
       }
 
-      final file = await _flushToDisk(wal, chunk, ts);
-      await _registerWithLocalSync(localSync, wal, file, ts, chunk.length, admittedGeneration);
+      // A device that does not auto-advance re-sends a range whose complete
+      // records an interrupted batch already saved, while an auto-advancing
+      // one continues with NEW audio that may start in the same second (the
+      // timerStart, and so the WAL id, is second-resolution). The id alone
+      // cannot tell the two apart, so compare the frame bytes: only a chunk
+      // head identical to the registered frames is a re-send and is dropped;
+      // anything else is new audio and is saved under the next free id.
+      var saveFrames = chunk;
+      var saveTs = ts;
+      final registered = await localSync.getAllWals();
+      final documentsDir = (await getApplicationDocumentsDirectory()).path;
+      while (saveFrames.isNotEmpty) {
+        final id = '${wal.device}_$saveTs';
+        final sameId = registered.where((w) => w.id == id).toList();
+        if (sameId.isEmpty) break;
+        var resentFrames = 0; // longest registered frame run that heads saveFrames
+        var occupiedFrames = 0;
+        for (final w in sameId) {
+          occupiedFrames = max(occupiedFrames, w.totalFrames);
+          final stored = await _readWalFrames(File('$documentsDir/${w.filePath}'));
+          if (stored == null || stored.isEmpty) continue;
+          final common = _commonPrefixFrames(stored, saveFrames);
+          if (common == stored.length || common == saveFrames.length) {
+            resentFrames = max(resentFrames, common);
+          }
+        }
+        if (resentFrames > 0) {
+          saveFrames = saveFrames.sublist(resentFrames);
+          saveTs += max(1, resentFrames ~/ effectiveFps);
+        } else {
+          // Same id, different audio: keep it all, one second after the occupant.
+          saveTs += max(1, occupiedFrames ~/ effectiveFps);
+        }
+      }
+      if (saveFrames.isNotEmpty) {
+        final file = await _flushToDisk(wal, saveFrames, saveTs);
+        await _registerWithLocalSync(localSync, wal, file, saveTs, saveFrames.length, admittedGeneration);
+      } else {
+        Logger.debug('RingStorageSync: chunk ts=$ts already registered in full; skipping re-received frames');
+      }
 
       final durationSecs = chunk.length ~/ effectiveFps;
       chunkTimerStart = ts + (durationSecs > 0 ? durationSecs : 1);
@@ -650,6 +690,17 @@ class RingStorageSyncImpl implements RingStorageSync {
           'startSeq=${batch.batchStartSeq} currentSeq=$currentSeq nextSeq=$nextSeq '
           'records=${batch.records.length} expected=$expectedBatchRecords pendingBytes=${batch.pendingBytes})',
         );
+        // The firmware moves its own read position to what it has sent (every
+        // ~2s while streaming and on disconnect) and rejects re-reads of that
+        // range, so complete records received before the interruption may be
+        // readable nowhere else. Save and register them, but still do NOT
+        // advance: a device that does not auto-advance re-sends the range and
+        // emitChunk skips frames already registered.
+        try {
+          await persistBatchRecords(batch.records);
+        } catch (e) {
+          Logger.debug('RingStorageSync: batch $batchNumber partial persist error (no advance): $e');
+        }
         return false;
       }
 
@@ -918,6 +969,44 @@ class RingStorageSyncImpl implements RingStorageSync {
       pendingBytes: reassembler.pendingBytes,
       records: records,
     );
+  }
+
+  /// Reads a WAL file ([len_u32_le][frame]...). Null when missing or malformed.
+  Future<List<List<int>>?> _readWalFrames(File file) async {
+    try {
+      if (!await file.exists()) return null;
+      final bytes = await file.readAsBytes();
+      final bd = ByteData.sublistView(bytes);
+      final frames = <List<int>>[];
+      var offset = 0;
+      while (offset + 4 <= bytes.length) {
+        final len = bd.getUint32(offset, Endian.little);
+        offset += 4;
+        if (offset + len > bytes.length) return null;
+        frames.add(bytes.sublist(offset, offset + len));
+        offset += len;
+      }
+      return offset == bytes.length ? frames : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static int _commonPrefixFrames(List<List<int>> a, List<List<int>> b) {
+    final n = min(a.length, b.length);
+    var i = 0;
+    while (i < n && _sameFrame(a[i], b[i])) {
+      i++;
+    }
+    return i;
+  }
+
+  static bool _sameFrame(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   /// Write opus frames to disk in WAL format: [frame_length_u32_le][frame_data]...
