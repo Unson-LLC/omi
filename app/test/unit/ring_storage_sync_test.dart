@@ -704,7 +704,8 @@ void main() {
       expect(connection.advanceCalls, [210]);
       expect(connection.readSeq, 210);
       expect(connection.stopCalls, greaterThanOrEqualTo(1));
-      expect(local.wals, hasLength(1));
+      // Batch 1 plus the one complete record batch 2 delivered before the interruption.
+      expect(local.wals, hasLength(2));
       expect(wal.status, WalStatus.miss);
     });
 
@@ -743,7 +744,8 @@ void main() {
 
       expect(connection.advanceCalls, [310]);
       expect(connection.readSeq, 310);
-      expect(local.wals, hasLength(1));
+      // Batch 1 plus the one complete record batch 2 delivered before the interruption.
+      expect(local.wals, hasLength(2));
       expect(wal.status, WalStatus.miss);
     });
 
@@ -782,7 +784,8 @@ void main() {
 
       expect(connection.advanceCalls, [360]);
       expect(connection.readSeq, 360);
-      expect(local.wals, hasLength(1));
+      // Batch 1 plus the one complete record batch 2 delivered before the interruption.
+      expect(local.wals, hasLength(2));
       expect(wal.status, WalStatus.miss);
     });
 
@@ -828,7 +831,8 @@ void main() {
       expect(connection.advanceCalls, [390]);
       expect(connection.readSeq, 390);
       expect(connection.stopCalls, greaterThanOrEqualTo(1));
-      expect(local.wals, hasLength(1));
+      // Batch 1 plus the one complete record batch 2 delivered before the interruption.
+      expect(local.wals, hasLength(2));
       expect(wal.status, WalStatus.miss);
     });
 
@@ -892,7 +896,9 @@ void main() {
 
       // Second attempt: re-reads batch 1, LocalWalSync deduplicates by Wal.id, advances both batches.
       await sync.syncAll();
-      expect(local.duplicateSkips, 1);
+      // The re-received chunk is recognised by the app (getAllWals) before LocalWalSync is asked again.
+      expect(local.duplicateSkips, 0);
+      expect(local.addCalls, 2);
       expect(local.wals, hasLength(2));
       expect(connection.advanceCalls, [610, 610, 620]);
       expect(connection.readSeq, 620);
@@ -996,7 +1002,9 @@ void main() {
       await sync.syncAll();
 
       expect(connection.advanceCalls, isEmpty);
-      expect(local.wals, isEmpty);
+      // The 4 complete records are kept; the trailing 100 bytes are not a record.
+      expect(local.wals, hasLength(1));
+      expect(local.wals.single.totalFrames, 20);
       expect(wal.status, WalStatus.miss);
     });
 
