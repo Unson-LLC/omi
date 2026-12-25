@@ -1249,7 +1249,8 @@ void main() {
       expect(sync.testHasNotifyStream, isFalse);
 
       // Data-loss check: the 6 received records must be saved and registered now.
-      expect(frameTags(local.wals), expectedTags(200, 216), reason: 'records 210..215 were received, never re-readable');
+      expect(frameTags(local.wals), expectedTags(200, 216),
+          reason: 'records 210..215 were received, never re-readable');
 
       // Next session resumes from the firmware position and ends up with every record exactly once.
       await sync.syncAll();
