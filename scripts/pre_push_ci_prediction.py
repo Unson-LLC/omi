@@ -112,6 +112,16 @@ ROUTING_INPUTS = {
     ".github/scripts/test_pre_push_ci_prediction.py",
 }
 
+# Unson-LLC/omi main requires `Dart Analyze & Tests` (gated by `has_app_dart` from
+# `app-analysis-tests`) on Line 1 merges; ensure verify-skill and selector updates
+# actually run that lane instead of skipping it.
+VERIFY_SKILL_APP_DART_INPUTS = {
+    ".github/scripts/verify_skill_status.py",
+    ".github/scripts/test_verify_skill_status.py",
+    ".github/workflows/verify-skill.yml",
+    "scripts/pre_push_ci_prediction.py",
+}
+
 FLUTTER_GENERATION_DEFINITION_INPUTS = {
     ".github/workflows/mobile-app-checks.yml",
 }
@@ -440,6 +450,9 @@ def resolve_impact(
 
         if path in WINDOWS_KGWORKER_NATIVE_CLOSURE_INPUTS:
             selected.add("windows-kgworker-native-closure")
+
+        if path in VERIFY_SKILL_APP_DART_INPUTS:
+            selected.add("app-analysis-tests")
 
     if any(_defines_flutter_generation(path) for path in normalized_paths):
         selected.update({"flutter-codegen", "flutter-l10n"})
