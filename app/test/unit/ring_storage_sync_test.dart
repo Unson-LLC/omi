@@ -1451,7 +1451,9 @@ void main() {
       await sync.syncAll();
       expect(connection.advanceCalls, isEmpty);
       expect(tagsOf(local.wals), expected(startSeq, startSeq + firstSendRecords));
-      final firstSessionFiles = {for (final w in local.wals) w.id: File('${tempDir.path}/${w.filePath}').readAsBytesSync()};
+      final firstSessionFiles = {
+        for (final w in local.wals) w.id: File('${tempDir.path}/${w.filePath}').readAsBytesSync(),
+      };
 
       await sync.syncAll();
       expect(connection.outOfRangeRejects, 0);

@@ -558,24 +558,38 @@ class RingStorageSyncImpl implements RingStorageSync {
       }
 
       // A device that does not auto-advance re-sends a range whose complete
-      // records an interrupted batch already saved. The first record's
-      // timestamp, and so the WAL id and file name, is the same, so a blind
-      // write would overwrite the file under a stale index entry while
-      // LocalWalSync dropped the longer WAL as a duplicate. Save only frames
-      // the index does not hold yet, under a later timerStart.
+      // records an interrupted batch already saved, while an auto-advancing
+      // one continues with NEW audio that may start in the same second (the
+      // timerStart, and so the WAL id, is second-resolution). The id alone
+      // cannot tell the two apart, so compare the frame bytes: only a chunk
+      // head identical to the registered frames is a re-send and is dropped;
+      // anything else is new audio and is saved under the next free id.
       var saveFrames = chunk;
       var saveTs = ts;
       final registered = await localSync.getAllWals();
-      while (true) {
+      final documentsDir = (await getApplicationDocumentsDirectory()).path;
+      while (saveFrames.isNotEmpty) {
         final id = '${wal.device}_$saveTs';
-        final existingFrames = registered.where((w) => w.id == id).fold<int>(0, (m, w) => max(m, w.totalFrames));
-        if (existingFrames <= 0) break;
-        if (existingFrames >= saveFrames.length) {
-          saveFrames = const [];
-          break;
+        final sameId = registered.where((w) => w.id == id).toList();
+        if (sameId.isEmpty) break;
+        var resentFrames = 0; // longest registered frame run that heads saveFrames
+        var occupiedFrames = 0;
+        for (final w in sameId) {
+          occupiedFrames = max(occupiedFrames, w.totalFrames);
+          final stored = await _readWalFrames(File('$documentsDir/${w.filePath}'));
+          if (stored == null || stored.isEmpty) continue;
+          final common = _commonPrefixFrames(stored, saveFrames);
+          if (common == stored.length || common == saveFrames.length) {
+            resentFrames = max(resentFrames, common);
+          }
         }
-        saveFrames = saveFrames.sublist(existingFrames);
-        saveTs += max(1, existingFrames ~/ effectiveFps);
+        if (resentFrames > 0) {
+          saveFrames = saveFrames.sublist(resentFrames);
+          saveTs += max(1, resentFrames ~/ effectiveFps);
+        } else {
+          // Same id, different audio: keep it all, one second after the occupant.
+          saveTs += max(1, occupiedFrames ~/ effectiveFps);
+        }
       }
       if (saveFrames.isNotEmpty) {
         final file = await _flushToDisk(wal, saveFrames, saveTs);
@@ -955,6 +969,44 @@ class RingStorageSyncImpl implements RingStorageSync {
       pendingBytes: reassembler.pendingBytes,
       records: records,
     );
+  }
+
+  /// Reads a WAL file ([len_u32_le][frame]...). Null when missing or malformed.
+  Future<List<List<int>>?> _readWalFrames(File file) async {
+    try {
+      if (!await file.exists()) return null;
+      final bytes = await file.readAsBytes();
+      final bd = ByteData.sublistView(bytes);
+      final frames = <List<int>>[];
+      var offset = 0;
+      while (offset + 4 <= bytes.length) {
+        final len = bd.getUint32(offset, Endian.little);
+        offset += 4;
+        if (offset + len > bytes.length) return null;
+        frames.add(bytes.sublist(offset, offset + len));
+        offset += len;
+      }
+      return offset == bytes.length ? frames : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static int _commonPrefixFrames(List<List<int>> a, List<List<int>> b) {
+    final n = min(a.length, b.length);
+    var i = 0;
+    while (i < n && _sameFrame(a[i], b[i])) {
+      i++;
+    }
+    return i;
+  }
+
+  static bool _sameFrame(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   /// Write opus frames to disk in WAL format: [frame_length_u32_le][frame_data]...
