@@ -1,0 +1,86 @@
+name: Mobile App Checks Retry
+
+# `iOS Compile Check` runs on the hosted `macos-26` pool. When that pool is out
+# of capacity GitHub gives up on the job itself ("The job was not acquired by
+# Runner of type hosted even after multiple attempts") and records it as
+# `cancelled` with no runner and no steps. The acquisition window is platform
+# controlled -- there is no workflow setting that lengthens it -- so
+# Mobile Release Eligibility then fails on a check that never ran
+# (run 51731265326, 2026-12-25; the same happened on 2026-12-23).
+#
+# This workflow re-runs the failed jobs of such a run. It only triggers a
+# re-run when every non-successful job in the run never started (cancelled, no
+# steps executed), so real failures and test results are never re-rolled.
+#
+# Safety:
+#   * `workflow_run` executes this file from the default branch with write
+#     tokens, so it never checks out or runs code from the triggering run/PR.
+#   * Same-repository runs only; fork PR runs are ignored.
+#   * Only the latest head of the branch is retried (a superseded run is
+#     cancelled on purpose by the concurrency group and must stay cancelled).
+#   * Bounded: at most MAX_ATTEMPTS total attempts, with a growing pause.
+#   * Permissions are limited to `actions: write` (re-run) and `contents: read`.
+
+on:
+  workflow_run:
+    workflows: ["Mobile App Checks"]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry-unacquired-runner:
+    name: Retry unacquired macOS runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'pull_request') &&
+      github.event.workflow_run.run_attempt < 3
+    steps:
+      - name: Re-run jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+
+          # Only jobs that never started count as "unacquired": cancelled with
+          # zero executed steps. Anything else non-successful is a real result.
+          jobs_json="$(gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100" \
+            --jq '.jobs[]' | jq -s '.')"
+
+          unacquired="$(jq '[.[] | select(.conclusion == "cancelled" and ((.steps // []) | length) == 0 and .runner_id == 0)] | length' <<<"$jobs_json")"
+          # Mobile Release Eligibility is the aggregate that fails because of
+          # the unacquired job; it is allowed to be failed alongside it.
+          other_bad="$(jq '[.[] | select(.name != "Mobile Release Eligibility"
+              and (.conclusion | IN("success", "skipped") | not)
+              and ((.conclusion == "cancelled" and ((.steps // []) | length) == 0 and .runner_id == 0) | not))] | length' <<<"$jobs_json")"
+
+          if [[ "$unacquired" -eq 0 ]]; then
+            echo "No job was left without a runner; nothing to retry."
+            exit 0
+          fi
+          if [[ "$other_bad" -ne 0 ]]; then
+            echo "Run has real failures besides unacquired runners; not retrying."
+            exit 0
+          fi
+
+          # A superseded run is cancelled by the concurrency group on purpose.
+          current_sha="$(gh api "repos/${REPO}/commits/$(jq -rn --arg b "$HEAD_BRANCH" '$b|@uri')" --jq '.sha')"
+          if [[ "$current_sha" != "$HEAD_SHA" ]]; then
+            echo "Branch ${HEAD_BRANCH} moved on from ${HEAD_SHA}; not retrying."
+            exit 0
+          fi
+
+          delay=$((60 * RUN_ATTEMPT))
+          echo "Re-running failed jobs of run ${RUN_ID} (attempt ${RUN_ATTEMPT}) after ${delay}s."
+          sleep "$delay"
+          gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/rerun-failed-jobs"
