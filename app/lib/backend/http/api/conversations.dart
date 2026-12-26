@@ -732,13 +732,15 @@ Future<UploadFilesResult> uploadLocalFilesV2(
   bool claimLiveCapture = false,
   Geolocation? geolocation,
   BrainbaseOfflineSync? brainbaseClient,
+  WalRejectionHandler? onRejected,
 }) async {
   assertWalSyncFilesAreFramedBins(files.map((file) => file.path));
-  final cloudflare = brainbaseClient ?? _brainbaseOfflineSync;
+  final cloudflare = brainbaseClient ?? brainbaseOfflineSync;
   if (cloudflare != null) {
     try {
       final sessionId = await cloudflare.upload(
         files,
+        onRejected: onRejected,
         onProgress: onUploadProgress,
         conversationId: conversationId,
       );
@@ -750,7 +752,13 @@ Future<UploadFilesResult> uploadLocalFilesV2(
           retryAfterSeconds: error.retryAfterSeconds,
         );
       }
-      throw SyncUploadHttpException(error.statusCode ?? 0, 'Cloudflare audio upload could not be confirmed');
+      final diagnostic = 'Cloudflare ${error.diagnostic}';
+      Logger.debug(diagnostic);
+      throw SyncUploadHttpException(error.statusCode ?? 0, diagnostic);
+    } catch (error) {
+      final diagnostic = 'Cloudflare prepare upload failed (${error.runtimeType})';
+      Logger.debug(diagnostic);
+      throw SyncUploadHttpException(0, diagnostic);
     }
   }
   String? captureManifest;
@@ -822,7 +830,7 @@ class SyncJobFetch {
   const SyncJobFetch(this.outcome, [this.status]);
 }
 
-final BrainbaseOfflineSync? _brainbaseOfflineSync = BrainbaseOfflineSync.fromEnvironment();
+final BrainbaseOfflineSync? brainbaseOfflineSync = BrainbaseOfflineSync.fromEnvironment();
 
 /// Cloudflare's canonical transcription acknowledgement is independent of
 /// transcript text: silence is a valid completed recording. Unknown states and
@@ -857,7 +865,7 @@ Future<SyncJobFetch> fetchSyncJobStatus(String jobId, {BrainbaseOfflineSync? bra
     // Never send this namespace to the Omi API: its 403/404 recovery policy
     // clears the job and would duplicate audio that Cloudflare already owns.
     try {
-      final cloudflare = brainbaseClient ?? _brainbaseOfflineSync;
+      final cloudflare = brainbaseClient ?? brainbaseOfflineSync;
       if (cloudflare == null) return const SyncJobFetch(SyncJobFetchOutcome.transient);
       final status = await cloudflare.fetchStatus(jobId.substring('cloudflare:'.length));
       return mapBrainbaseSyncJobStatus(

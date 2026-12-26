@@ -6,6 +6,7 @@ import 'package:omi/backend/http/api/users.dart';
 import 'package:omi/backend/http/shared.dart';
 import 'package:omi/backend/schema/geolocation.dart';
 import 'package:omi/services/account_cutover/account_cutover_runtime.dart';
+import 'package:omi/services/brainbase_ingest/brainbase_offline_sync.dart';
 import 'package:omi/services/wals/sync_rate_limit_reconciliation.dart';
 import 'package:omi/services/wals/sync_rate_limiter.dart';
 import 'package:omi/utils/analytics/analytics_manager.dart';
@@ -34,6 +35,7 @@ class SyncUploadGate {
   SyncUploadGate({
     required SyncRateLimiter limiter,
     required SyncFilesUploader uploader,
+    this.brainbaseClient,
     required FairUseStatusLoader fairUseStatusLoader,
     UploadTelemetryEmitter? telemetryEmitter,
     UploadAttemptIdFactory? attemptIdFactory,
@@ -48,6 +50,7 @@ class SyncUploadGate {
   static final SyncUploadGate instance = SyncUploadGate(
     limiter: SyncRateLimiter.instance,
     uploader: uploadLocalFilesV2,
+    brainbaseClient: brainbaseOfflineSync,
     fairUseStatusLoader: getFairUseStatus,
     telemetryEmitter: _emitProductionTelemetry,
   );
@@ -56,6 +59,7 @@ class SyncUploadGate {
 
   final SyncRateLimiter _limiter;
   final SyncFilesUploader _uploader;
+  final BrainbaseOfflineSync? brainbaseClient;
   final FairUseStatusLoader _fairUseStatusLoader;
   final UploadTelemetryEmitter? _telemetryEmitter;
   final UploadAttemptIdFactory _attemptIdFactory;
@@ -150,6 +154,7 @@ class SyncUploadGate {
     String? conversationId,
     bool claimLiveCapture = false,
     Geolocation? geolocation,
+    WalRejectionHandler? onRejected,
   }) async {
     await _uploadMutex.acquire();
     try {
@@ -187,13 +192,21 @@ class SyncUploadGate {
       );
 
       try {
-        final result = await _uploader(
-          files,
-          onUploadProgress: onUploadProgress,
-          conversationId: conversationId,
-          claimLiveCapture: claimLiveCapture,
-          geolocation: geolocation,
-        );
+        final result = brainbaseClient != null
+            ? await uploadLocalFilesV2(files,
+                brainbaseClient: brainbaseClient,
+                onRejected: onRejected,
+                onUploadProgress: onUploadProgress,
+                conversationId: conversationId,
+                claimLiveCapture: claimLiveCapture,
+                geolocation: geolocation)
+            : await _uploader(
+                files,
+                onUploadProgress: onUploadProgress,
+                conversationId: conversationId,
+                claimLiveCapture: claimLiveCapture,
+                geolocation: geolocation,
+              );
         _limiter.clear();
         _emitTelemetry(
           RecordingUploadTelemetry.completedEvent,

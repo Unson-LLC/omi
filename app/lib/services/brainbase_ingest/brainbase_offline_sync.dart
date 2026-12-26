@@ -24,6 +24,8 @@ typedef BrainbaseOfflineUploadProgress = void Function(
   double speedKBps,
 );
 
+typedef WalRejectionHandler = Future<void> Function(Map<String, String> rejectedPaths, String batchHash);
+
 class BrainbaseOfflineSyncException implements Exception {
   BrainbaseOfflineSyncException(
     this.message, {
@@ -36,6 +38,12 @@ class BrainbaseOfflineSyncException implements Exception {
   final int? statusCode;
   final int? retryAfterSeconds;
   final Object? cause;
+
+  // Never render response bodies, signed URLs, file names or exception text.
+  String get diagnostic {
+    final kind = cause?.runtimeType.toString() ?? 'invalid response';
+    return statusCode == null ? '$message ($kind)' : message;
+  }
 
   @override
   String toString() {
@@ -141,12 +149,14 @@ class BrainbaseOfflineSync {
   Future<String> upload(
     List<File> files, {
     BrainbaseOfflineUploadProgress? onProgress,
+    WalRejectionHandler? onRejected,
     String? conversationId,
   }) {
     final operation = _serial.then<String>(
       (_) => _uploadImpl(
         files,
         onProgress: onProgress,
+        onRejected: onRejected,
         conversationId: conversationId,
       ),
     );
@@ -184,21 +194,53 @@ class BrainbaseOfflineSync {
   Future<String> _uploadImpl(
     List<File> files, {
     required BrainbaseOfflineUploadProgress? onProgress,
+    required WalRejectionHandler? onRejected,
     required String? conversationId,
   }) async {
     if (files.isEmpty) {
       throw BrainbaseOfflineSyncException('offline upload requires at least one file');
     }
-    final metadata = <_RecordingMetadata>[];
-    var totalBytes = 0;
-    for (final file in files) {
-      final item = await _parseMetadata(file);
-      metadata.add(item);
-      totalBytes += item.byteLength;
-    }
-
     await _ensureJournal();
-    final hash = await _hashBatch(files, conversationId);
+    final originalHash = await batchKey(files, conversationId);
+    final metadata = <_RecordingMetadata>[];
+    final audio = <Uint8List>[];
+    final rejected = <String, String>{};
+    var totalBytes = 0;
+    var firstFrameCount = 0;
+    for (final file in files) {
+      try {
+        final item = await _parseMetadata(file);
+        final frames = _parseFrames(await file.readAsBytes());
+        audio.add(_transcode(item, frames));
+        if (metadata.isEmpty) firstFrameCount = frames.length;
+        metadata.add(item);
+        totalBytes += item.byteLength;
+      } on _InvalidWal catch (error) {
+        rejected[file.path] = error.message;
+      }
+    }
+    final hash =
+        rejected.isEmpty ? originalHash : await batchKey(metadata.map((item) => item.file).toList(), conversationId);
+    final legacy = _journal[originalHash];
+    if (legacy != null && rejected.isNotEmpty) {
+      // The old uploader stopped at the first bad frame. Never shift a
+      // sequence already acknowledged by the Worker onto a different file.
+      final prefix = files.takeWhile((file) => !rejected.containsKey(file.path)).length;
+      if (legacy.completedSequences.any((index) => index < 0 || index >= prefix) ||
+          (_journal[hash] != null && _journal[hash]!.sessionId != legacy.sessionId)) {
+        throw BrainbaseOfflineSyncException('resume upload session failed: inconsistent journal');
+      }
+      if (metadata.isNotEmpty) {
+        // Save both keys atomically. After a crash before the WAL
+        // index save, the original group must still be discoverable.
+        _journal[hash] = legacy;
+        await _saveJournal();
+      }
+    }
+    if (rejected.isNotEmpty) {
+      await onRejected?.call(rejected, hash);
+      if (metadata.isEmpty) throw _InvalidWal(rejected.values.first);
+    }
     var batch = _journal[hash];
     var sessionId = batch?.sessionId;
     BrainbaseOfflineStatus? existingStatus;
@@ -213,11 +255,10 @@ class BrainbaseOfflineSync {
         return sessionId;
       }
     } else {
-      final firstFrames = _parseFrames(await metadata.first.file.readAsBytes());
       final durationSeconds = math
           .max(
             _minimumChunkDurationSeconds,
-            (firstFrames.length * metadata.first.frameSize / metadata.first.sampleRate).round(),
+            (firstFrameCount * metadata.first.frameSize / metadata.first.sampleRate).round(),
           )
           .toInt();
       sessionId = await _createSession(metadata.first, conversationId, durationSeconds);
@@ -229,15 +270,14 @@ class BrainbaseOfflineSync {
     final completed = <int>{...?batch?.completedSequences};
     final stopwatch = Stopwatch()..start();
     var sentBytes = 0;
-    for (var sequence = 0; sequence < files.length; sequence++) {
+    for (var sequence = 0; sequence < metadata.length; sequence++) {
       final item = metadata[sequence];
       if (completed.contains(sequence)) {
         sentBytes += item.byteLength;
         _reportProgress(onProgress, sentBytes, totalBytes, stopwatch);
         continue;
       }
-      final raw = await item.file.readAsBytes();
-      final wav = _transcode(item, raw);
+      final wav = audio[sequence];
       final digest = sha256.convert(wav).toString();
       final presign = await _presign(
         sessionId: sessionId,
@@ -253,7 +293,11 @@ class BrainbaseOfflineSync {
             cause: presign,
           );
         }
-        await _putWav(Uri.parse(putUrl), wav, digest);
+        final uri = Uri.tryParse(putUrl);
+        if (uri == null || !uri.hasAuthority) {
+          throw BrainbaseOfflineSyncException('presign audio chunk returned invalid URL');
+        }
+        await _putWav(uri, wav, digest);
       }
       await _complete(sessionId, sequence);
       completed.add(sequence);
@@ -274,13 +318,13 @@ class BrainbaseOfflineSync {
     final name = p.basename(file.path);
     final parsed = BatchRecordingInfo.fromFileName(name);
     if (parsed == null) {
-      throw BrainbaseOfflineSyncException('unsupported WAL filename: $name');
+      throw _InvalidWal('unsupported WAL filename');
     }
     final match = RegExp(
       r'^audio_(.+)_(pcm16|pcm8|opus(?:_fs320)?)_(\d+)_(\d+)_fs(\d+)(?:_r[^_]+)?_(\d+)\.bin$',
     ).firstMatch(name);
     if (match == null) {
-      throw BrainbaseOfflineSyncException('WAL filename metadata is incomplete: $name');
+      throw _InvalidWal('WAL filename metadata is incomplete');
     }
     final sampleRate = int.tryParse(match.group(3)!);
     final channels = int.tryParse(match.group(4)!);
@@ -293,21 +337,21 @@ class BrainbaseOfflineSync {
         frameSize == null ||
         frameSize <= 0 ||
         timestamp == null) {
-      throw BrainbaseOfflineSyncException('invalid WAL filename metadata: $name');
+      throw _InvalidWal('invalid WAL filename metadata');
     }
     if (channels != 1) {
-      throw BrainbaseOfflineSyncException(
-        'Worker accepts mono audio only (channels=$channels): $name',
+      throw _InvalidWal(
+        'Worker accepts mono audio only (channels=$channels)',
       );
     }
     final codecName = match.group(2)!;
     final codec = mapNameToCodec(codecName);
     if (!codec.isCustomSttSupported) {
-      throw BrainbaseOfflineSyncException('unsupported audio codec: $codecName');
+      throw _InvalidWal('unsupported audio codec');
     }
     final stat = await file.stat();
     if (stat.type != FileSystemEntityType.file) {
-      throw BrainbaseOfflineSyncException('WAL path is not a file: ${file.path}');
+      throw BrainbaseOfflineSyncException('read WAL failed: unavailable file');
     }
     return _RecordingMetadata(
       file: file,
@@ -324,8 +368,10 @@ class BrainbaseOfflineSync {
     );
   }
 
-  Uint8List _transcode(_RecordingMetadata metadata, Uint8List raw) {
-    final frames = _parseFrames(raw);
+  Uint8List _transcode(_RecordingMetadata metadata, List<Uint8List> frames) {
+    if (metadata.codec == BleAudioCodec.pcm16 && frames.any((frame) => frame.length.isOdd)) {
+      throw _InvalidWal('incomplete PCM sample');
+    }
     final transcoder = AudioTranscoderFactory.createToWav(
       sourceCodec: metadata.codec,
       sampleRate: metadata.sampleRate,
@@ -344,8 +390,8 @@ class BrainbaseOfflineSync {
         try {
           validator.transcode(frames[index]);
         } catch (error) {
-          throw BrainbaseOfflineSyncException(
-            'unable to decode Opus frame $index in ${p.basename(metadata.file.path)}',
+          throw _InvalidWal(
+            'unable to decode Opus frame $index',
             cause: error,
           );
         }
@@ -353,8 +399,8 @@ class BrainbaseOfflineSync {
     }
     final wav = transcoder.transcodeFrames(frames);
     if (wav.length <= 44) {
-      throw BrainbaseOfflineSyncException(
-        'audio WAL produced no decodable audio: ${p.basename(metadata.file.path)}',
+      throw _InvalidWal(
+        'audio WAL produced no decodable audio',
       );
     }
     return wav;
@@ -365,21 +411,28 @@ class BrainbaseOfflineSync {
     var offset = 0;
     while (offset < data.length) {
       if (data.length - offset < 4) {
-        throw BrainbaseOfflineSyncException('truncated WAL frame header');
+        throw _InvalidWal('truncated WAL frame header');
       }
       final length = ByteData.sublistView(data, offset, offset + 4).getUint32(0, Endian.little);
       offset += 4;
       if (length == 0 || length > data.length - offset) {
-        throw BrainbaseOfflineSyncException('invalid WAL frame length: $length');
+        throw _InvalidWal('invalid WAL frame length');
       }
       frames.add(Uint8List.sublistView(data, offset, offset + length));
       offset += length;
     }
-    if (frames.isEmpty) throw BrainbaseOfflineSyncException('empty audio WAL');
+    if (frames.isEmpty) throw _InvalidWal('empty audio WAL');
     return frames;
   }
 
-  Future<String> _hashBatch(List<File> files, String? conversationId) async {
+  Future<String?> journalKeyFor(List<File> files, String? conversationId) async {
+    await _ensureJournal();
+    if (_journal.isEmpty) return null;
+    final hash = await batchKey(files, conversationId);
+    return _journal.containsKey(hash) ? hash : null;
+  }
+
+  Future<String> batchKey(List<File> files, String? conversationId) async {
     final output = _DigestSink();
     final input = sha256.startChunkedConversion(output);
     void addText(String value) => input.add(utf8.encode(value));
@@ -608,7 +661,7 @@ class BrainbaseOfflineSync {
     };
     if (!closed.contains(status.status.toLowerCase())) {
       throw BrainbaseOfflineSyncException(
-        'cannot resume session in unknown state: ${status.status}',
+        'cannot resume session in unknown state',
       );
     }
   }
@@ -740,6 +793,13 @@ class BrainbaseOfflineSync {
     }
     return null;
   }
+}
+
+class _InvalidWal extends BrainbaseOfflineSyncException {
+  _InvalidWal(String reason, {Object? cause}) : super(reason, cause: cause);
+
+  @override
+  String get diagnostic => 'validate audio WAL ($message)';
 }
 
 class _RecordingMetadata {

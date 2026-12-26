@@ -104,7 +104,10 @@ List<Wal> nextSyncUploadBatch(List<Wal> pending, int nowSeconds) {
   final conversationId = ordered.first.conversationId;
   final locationKey = _walLocationBatchKey(ordered.first);
   return ordered
-      .where((wal) => wal.conversationId == conversationId && _walLocationBatchKey(wal) == locationKey)
+      .where((wal) =>
+          wal.conversationId == conversationId &&
+          _walLocationBatchKey(wal) == locationKey &&
+          wal.offlineBatchHash == ordered.first.offlineBatchHash)
       .take(_syncUploadBatchLimit)
       .toList();
 }
@@ -513,6 +516,18 @@ class LocalWalSyncImpl implements LocalWalSync {
           throw Exception('Flushing to storage failed. Cannot get file path.');
         }
 
+        // Index snapshots can include a memory WAL, but its frames are not
+        // serialized. Never truncate a surviving file with an empty buffer.
+        if (wal.data.isEmpty) {
+          wal.filePath = wal.getFileName();
+          wal.storage = WalStorage.disk;
+          if (!await File(filePath).exists() || await File(filePath).length() == 0) {
+            wal.markCorrupted(reason: 'missing buffered frames');
+          }
+          flushedCount++;
+          continue;
+        }
+
         List<int> data = [];
         for (int i = 0; i < wal.data.length; i++) {
           var frame = wal.data[i];
@@ -525,7 +540,9 @@ class LocalWalSyncImpl implements LocalWalSync {
           data.addAll(byteFrame.buffer.asUint8List());
         }
         final file = File(filePath);
-        await file.writeAsBytes(data);
+        final temporary = File('$filePath.${DateTime.now().microsecondsSinceEpoch}.part');
+        await temporary.writeAsBytes(data, flush: true);
+        await temporary.rename(file.path);
         wal.filePath = wal.getFileName();
         wal.storage = WalStorage.disk;
 
@@ -803,7 +820,67 @@ class LocalWalSyncImpl implements LocalWalSync {
   Future<SyncLocalFilesResponse?> syncLiveCaptureOnly({IWalSyncProgressListener? progress}) =>
       _syncAll(progress: progress, liveCaptureOnly: true);
 
-  Future<SyncLocalFilesResponse?> _syncAll({IWalSyncProgressListener? progress, required bool liveCaptureOnly}) async {
+  // A new recording can push a member of an old five-file batch into the
+  // next batch. Only an exact v1 content hash can prove the original group.
+  Future<void> _restoreOfflineGroups(List<Wal> pending) async {
+    final client = _uploadGate.brainbaseClient;
+    if (client == null || pending.length < 2) return;
+    final groups = <(String?, String?), List<Wal>>{};
+    for (final wal in pending) {
+      if (wal.offlineBatchHash != null) continue;
+      (groups[(wal.conversationId, _walLocationBatchKey(wal))] ??= []).add(wal);
+    }
+    for (final group in groups.values) {
+      group.sort((a, b) => b.timerStart.compareTo(a.timerStart));
+      final files = <File?>[];
+      final empty = <int>[];
+      for (final wal in group) {
+        final path = await Wal.getFilePath(wal.filePath);
+        final file = path == null ? null : File(path);
+        final stat = await file?.stat();
+        if (stat?.type == FileSystemEntityType.file && stat?.size == 0) empty.add(files.length);
+        files.add(stat?.type == FileSystemEntityType.file ? file : null);
+      }
+      for (final index in empty) {
+        if (group[index].offlineBatchHash != null) continue;
+        search:
+        for (var start = max(0, index - _syncUploadBatchLimit + 1); start < index; start++) {
+          for (var end = min(start + _syncUploadBatchLimit, group.length); end > index; end--) {
+            final members = group.sublist(start, end);
+            if (members.any((wal) => wal.offlineBatchHash != null)) continue;
+            final window = files.sublist(start, end).whereType<File>().toList();
+            if (window.length != members.length) continue;
+            final hash = await client.journalKeyFor(window, members.first.conversationId);
+            if (hash == null) continue;
+            for (final wal in members) {
+              wal.offlineBatchHash = hash;
+            }
+            break search;
+          }
+        }
+      }
+    }
+  }
+
+  Future<void> _recordRejected(
+      int generation, List<Wal> members, List<File> files, Map<String, String> rejected, String hash) async {
+    if (!_isCurrent(generation)) throw StateError('WAL session changed');
+    for (var i = 0; i < members.length; i++) {
+      final reason = rejected[files[i].path];
+      if (reason == null) {
+        members[i].offlineBatchHash = hash;
+      } else {
+        members[i].markCorrupted(reason: reason);
+        DebugLogManager.logWarning('validate audio WAL failed', {'reason': reason});
+      }
+    }
+    await _saveWalsToFile(generation);
+    _notifyUpdated(generation);
+    if (!_isCurrent(generation)) throw StateError('WAL session changed');
+  }
+
+  Future<SyncLocalFilesResponse?> _syncAll(
+      {IWalSyncProgressListener? progress, required bool liveCaptureOnly, String? onlyBatch}) async {
     final generation = _sessionGeneration;
     await _flush(generation);
     if (!_isCurrent(generation)) return null;
@@ -812,7 +889,10 @@ class LocalWalSyncImpl implements LocalWalSync {
 
     final initialNowSeconds = _now().millisecondsSinceEpoch ~/ 1000;
     var wals = _wals
-        .where((wal) => isAutoUploadEligible(wal) && (!liveCaptureOnly || isLiveCaptureWal(wal, initialNowSeconds)))
+        .where((wal) =>
+            isAutoUploadEligible(wal) &&
+            (onlyBatch == null || wal.offlineBatchHash == onlyBatch) &&
+            (!liveCaptureOnly || isLiveCaptureWal(wal, initialNowSeconds)))
         .toList();
     if (wals.isEmpty) {
       Logger.debug("All synced!");
@@ -826,6 +906,8 @@ class LocalWalSyncImpl implements LocalWalSync {
       return null;
     }
 
+    await _restoreOfflineGroups(_wals.where(isAutoUploadEligible).toList());
+    if (!_isCurrent(generation)) return null;
     DebugLogManager.logEvent('local_upload_started', {'walCount': wals.length});
 
     var resp = SyncLocalFilesResponse(newConversationIds: [], updatedConversationIds: []);
@@ -845,10 +927,22 @@ class LocalWalSyncImpl implements LocalWalSync {
       // Re-snapshot between batches so a newly captured WAL can preempt an
       // hours-long historical drain without waiting for the original list.
       final batchNowSeconds = _now().millisecondsSinceEpoch ~/ 1000;
-      final candidates = _wals.where((wal) => isAutoUploadEligible(wal) && !attemptedWalIds.contains(wal.id)).toList();
+      final candidates = _wals
+          .where((wal) =>
+              isAutoUploadEligible(wal) &&
+              (onlyBatch == null || wal.offlineBatchHash == onlyBatch) &&
+              !attemptedWalIds.contains(wal.id))
+          .toList();
       final pending = candidates.where((wal) => !liveCaptureOnly || isLiveCaptureWal(wal, batchNowSeconds)).toList();
       if (pending.isEmpty) break;
       final batch = nextSyncUploadBatch(pending, batchNowSeconds);
+      if (batch.isNotEmpty &&
+          batch.first.offlineBatchHash != null &&
+          candidates.any((wal) => wal.offlineBatchHash == batch.first.offlineBatchHash && !batch.contains(wal))) {
+        // A live-only drain cannot split a recovered session.
+        attemptedWalIds.addAll(batch.map((wal) => wal.id));
+        continue;
+      }
       if (batch.isEmpty) break;
       attemptedWalIds.addAll(batch.map((wal) => wal.id));
       final batchConversationId = batch.first.conversationId;
@@ -930,6 +1024,8 @@ class LocalWalSyncImpl implements LocalWalSync {
       }
 
       if (files.isEmpty) {
+        await _saveWalsToFile(generation);
+        _notifyUpdated(generation);
         Logger.debug("Files are empty");
         continue;
       }
@@ -953,8 +1049,18 @@ class LocalWalSyncImpl implements LocalWalSync {
         // wait for server-side processing here; the reconciler resolves the
         // job_id later. Only WALs that actually became files (batchWals) are
         // mutated — corrupted ones already short-circuited above.
+        final expected = batch.first.offlineBatchHash;
+        final client = _uploadGate.brainbaseClient;
+        if (client != null && expected != null && await client.batchKey(files, batchConversationId) != expected) {
+          throw StateError('Cloudflare resume upload session failed (WAL group changed)');
+        }
         final result = await _uploadGate.upload(
           files,
+          onRejected: (rejected, hash) async {
+            await _recordRejected(generation, batchWals, files, rejected, hash);
+            corruptedCount += rejected.length;
+            batchWals.removeWhere((wal) => wal.status == WalStatus.corrupted);
+          },
           conversationId: batchWals.first.conversationId,
           claimLiveCapture: claimLiveCapture,
           geolocation: batchWals.first.geolocation,
@@ -1087,6 +1193,12 @@ class LocalWalSyncImpl implements LocalWalSync {
       return null;
     }
     final walToSync = matches.first;
+    if (walToSync.status == WalStatus.corrupted) return null;
+    await _restoreOfflineGroups(_wals.where(isAutoUploadEligible).toList());
+    if (!_isCurrent(generation)) return null;
+    if (walToSync.offlineBatchHash != null && walToSync.status == WalStatus.miss) {
+      return _syncAll(progress: progress, liveCaptureOnly: false, onlyBatch: walToSync.offlineBatchHash);
+    }
     // A deliberate single-recording retry is a fresh start, so it restores the
     // auto-upload budget a previous failure spent. It costs at most one extra
     // upload for a permanently refused recording: the reconciler spends the
@@ -1142,6 +1254,7 @@ class LocalWalSyncImpl implements LocalWalSync {
       return resp;
     }
 
+    final singleFile = walFile;
     try {
       // Upload only — no poll-to-terminal. Reconciler resolves the job later.
       final claimLiveCapture = canClaimLiveCapture(
@@ -1154,7 +1267,8 @@ class LocalWalSyncImpl implements LocalWalSync {
         _now().millisecondsSinceEpoch ~/ 1000,
       );
       final result = await _uploadGate.upload(
-        [walFile],
+        [singleFile],
+        onRejected: (rejected, hash) => _recordRejected(generation, [walToSync], [singleFile], rejected, hash),
         conversationId: walToSync.conversationId,
         claimLiveCapture: claimLiveCapture,
         geolocation: walToSync.geolocation,

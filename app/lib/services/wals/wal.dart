@@ -205,6 +205,10 @@ class Wal {
 
   /// Unix timestamp (seconds) when the audio was uploaded (202 received).
   int uploadedAt;
+  String? corruptionReason;
+
+  /// Preserve the filtered retry group if finalize fails or the app exits.
+  String? offlineBatchHash;
 
   String get id => '${device}_$timerStart';
 
@@ -241,7 +245,8 @@ class Wal {
 
   /// Marks this recording as terminally unavailable and clears any transient
   /// upload presentation left by an interrupted attempt.
-  void markCorrupted() {
+  void markCorrupted({String? reason}) {
+    corruptionReason = reason;
     status = WalStatus.corrupted;
     isSyncing = false;
     syncStartedAt = null;
@@ -297,6 +302,8 @@ class Wal {
     this.lastRetryAt = 0,
     this.jobId,
     this.uploadedAt = 0,
+    this.corruptionReason,
+    this.offlineBatchHash,
   }) : data = data ?? [] {
     frameSize = codec.getFrameSize();
   }
@@ -329,6 +336,8 @@ class Wal {
       lastRetryAt: json['last_retry_at'] ?? 0,
       jobId: json['job_id'],
       uploadedAt: json['uploaded_at'] ?? 0,
+      corruptionReason: json['corruption_reason'],
+      offlineBatchHash: json['offline_batch_hash'],
     );
   }
 
@@ -357,6 +366,8 @@ class Wal {
       'last_retry_at': lastRetryAt,
       'job_id': jobId,
       'uploaded_at': uploadedAt,
+      if (corruptionReason != null) 'corruption_reason': corruptionReason,
+      if (offlineBatchHash != null) 'offline_batch_hash': offlineBatchHash,
     };
   }
 
