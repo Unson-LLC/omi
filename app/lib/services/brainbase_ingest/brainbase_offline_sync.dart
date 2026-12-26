@@ -796,7 +796,7 @@ class BrainbaseOfflineSync {
 }
 
 class _InvalidWal extends BrainbaseOfflineSyncException {
-  _InvalidWal(String reason, {Object? cause}) : super(reason, cause: cause);
+  _InvalidWal(super.message, {super.cause});
 
   @override
   String get diagnostic => 'validate audio WAL ($message)';

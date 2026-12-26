@@ -9,6 +9,45 @@ import 'package:http/testing.dart';
 import 'package:omi/services/brainbase_ingest/brainbase_offline_sync.dart';
 
 void main() {
+  test('uploads a healthy suffix after invalid leading and middle files with contiguous sequences', () async {
+    final directory = await Directory.systemTemp.createTemp('suffix_wal_');
+    addTearDown(() => directory.delete(recursive: true));
+    final files = [
+      for (var i = 0; i < 4; i++) await _writePcmWal(directory, timestampMilliseconds: 1700000000000 - i * 60000),
+    ];
+    await files.first.writeAsBytes([]);
+    await files[2].writeAsBytes([2, 0, 0, 0, 1]);
+    final paths = <String>[];
+    final rejected = <String, String>{};
+    final sync = BrainbaseOfflineSync(
+      baseUrl: 'https://ingest.test',
+      token: 'fixture',
+      journalDirectory: directory,
+      client: MockClient((request) async {
+        paths.add(request.url.path);
+        if (request.url.path.endsWith('/presign')) return _json({'alreadyUploaded': true});
+        if (request.url.path.endsWith('/complete')) return _json({'ok': true});
+        if (request.url.path.endsWith('/finalize')) return _json({'queued': true});
+        return _json({'sessionId': 'suffix'});
+      }),
+    );
+    expect(
+        await sync.upload(files, onRejected: (reasons, hash) async {
+          expect(paths, isEmpty);
+          rejected.addAll(reasons);
+        }),
+        'suffix');
+    expect(rejected, {files.first.path: 'empty audio WAL', files[2].path: 'invalid WAL frame length'});
+    expect(paths, [
+      '/v1/upload-sessions',
+      for (var i = 0; i < 2; i++) ...[
+        '/v1/upload-sessions/suffix/chunks/$i/presign',
+        '/v1/upload-sessions/suffix/chunks/$i/complete',
+      ],
+      '/v1/upload-sessions/suffix/finalize',
+    ]);
+  });
+
   for (final count in [4, 3]) {
     test('resumes original $count-chunk journal and retries finalize with clean files', () async {
       final directory = await Directory.systemTemp.createTemp('legacy_wal_');
