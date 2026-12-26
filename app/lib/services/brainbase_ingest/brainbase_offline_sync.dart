@@ -12,8 +12,11 @@ import 'package:path_provider/path_provider.dart';
 import 'package:omi/backend/schema/bt_device/bt_device.dart';
 import 'package:omi/env/env.dart';
 import 'package:omi/env/environment_profile.dart';
+import 'package:omi/services/brainbase_ingest/brainbase_resync_policy.dart';
 import 'package:omi/utils/audio/audio_transcoder.dart';
 import 'package:omi/utils/batch_recording.dart';
+
+export 'package:omi/services/brainbase_ingest/brainbase_resync_policy.dart';
 
 /// Progress reported while a local WAL batch is being sent to the ingest
 /// worker. Bytes refer to the source WAL files, so the value remains stable
@@ -52,6 +55,15 @@ class BrainbaseOfflineSyncException implements Exception {
   }
 }
 
+/// Thrown when automatic resync rotations for a batch have reached the cap.
+/// The message is always a bounded, sanitized reason safe for logs and UI.
+class BrainbaseResyncLimitExceededException extends BrainbaseOfflineSyncException {
+  BrainbaseResyncLimitExceededException(super.message);
+
+  @override
+  String get diagnostic => message;
+}
+
 /// A server-side view of one upload session.
 class BrainbaseOfflineStatus {
   const BrainbaseOfflineStatus({
@@ -59,6 +71,8 @@ class BrainbaseOfflineStatus {
     required this.status,
     required this.chunkCount,
     required this.httpStatus,
+    this.createdAt,
+    this.serverTime,
     this.recordedAt,
     this.transcript = '',
     this.conversationId,
@@ -67,12 +81,18 @@ class BrainbaseOfflineStatus {
   final String sessionId;
   final String status;
   final int chunkCount;
+  final DateTime? createdAt;
+  final DateTime? serverTime;
   final DateTime? recordedAt;
   final String transcript;
   final String? conversationId;
   final int httpStatus;
 
-  bool get isTranscribed => status.toLowerCase() == 'transcribed';
+  String get normalizedStatus => status.trim().toLowerCase();
+  bool get isTranscribed => normalizedStatus == 'transcribed';
+  bool get isFailed => normalizedStatus == 'failed';
+  bool get isOpen => normalizedStatus == 'open';
+  bool get isInProgress => normalizedStatus == 'queued' || normalizedStatus == 'transcribing';
 
   @override
   String toString() => 'BrainbaseOfflineStatus(sessionId: $sessionId, status: $status, chunkCount: $chunkCount)';
@@ -92,9 +112,13 @@ class BrainbaseOfflineSync {
     this.requestTimeout = const Duration(seconds: 15),
     this.uploadTimeout = const Duration(seconds: 60),
     this.authFailureCooldown = const Duration(seconds: 30),
+    this.maxOpenSessionAge = brainbaseMaxOpenSessionAge,
+    this.maxAutoResyncAttempts = brainbaseMaxAutoResyncAttempts,
+    DateTime Function()? clock,
   })  : _client = client ?? http.Client(),
         _configuredJournalDirectory = journalDirectory,
-        _baseUri = _parseBaseUrl(baseUrl);
+        _baseUri = _parseBaseUrl(baseUrl),
+        _clock = clock ?? DateTime.now;
 
   static const _journalVersion = 1;
   static const _minimumChunkDurationSeconds = 5;
@@ -107,6 +131,9 @@ class BrainbaseOfflineSync {
   final Duration requestTimeout;
   final Duration uploadTimeout;
   final Duration authFailureCooldown;
+  final Duration maxOpenSessionAge;
+  final int maxAutoResyncAttempts;
+  final DateTime Function() _clock;
 
   File? _journalFile;
   Future<void>? _journalInitialization;
@@ -151,6 +178,7 @@ class BrainbaseOfflineSync {
     BrainbaseOfflineUploadProgress? onProgress,
     WalRejectionHandler? onRejected,
     String? conversationId,
+    bool resetResyncLimit = false,
   }) {
     final operation = _serial.then<String>(
       (_) => _uploadImpl(
@@ -158,6 +186,7 @@ class BrainbaseOfflineSync {
         onProgress: onProgress,
         onRejected: onRejected,
         conversationId: conversationId,
+        resetResyncLimit: resetResyncLimit,
       ),
     );
     _serial = operation.then<void>(
@@ -181,7 +210,11 @@ class BrainbaseOfflineSync {
       ),
     );
     final body = _decodeObject(response, 'fetch transcript session');
-    final status = _parseStatus(body, httpStatus: response.statusCode);
+    final status = _parseStatus(
+      body,
+      httpStatus: response.statusCode,
+      serverTime: _parseHttpDate(response.headers['date']),
+    );
     if (status.sessionId != normalized) {
       throw BrainbaseOfflineSyncException(
         'transcript session response id does not match the requested session',
@@ -196,6 +229,7 @@ class BrainbaseOfflineSync {
     required BrainbaseOfflineUploadProgress? onProgress,
     required WalRejectionHandler? onRejected,
     required String? conversationId,
+    required bool resetResyncLimit,
   }) async {
     if (files.isEmpty) {
       throw BrainbaseOfflineSyncException('offline upload requires at least one file');
@@ -230,7 +264,7 @@ class BrainbaseOfflineSync {
           (_journal[hash] != null && _journal[hash]!.sessionId != legacy.sessionId)) {
         throw BrainbaseOfflineSyncException('resume upload session failed: inconsistent journal');
       }
-      if (metadata.isNotEmpty) {
+      if (metadata.isNotEmpty && _journal[hash] == null) {
         // Save both keys atomically. After a crash before the WAL
         // index save, the original group must still be discoverable.
         _journal[hash] = legacy;
@@ -241,33 +275,73 @@ class BrainbaseOfflineSync {
       await onRejected?.call(rejected, hash);
       if (metadata.isEmpty) throw _InvalidWal(rejected.values.first);
     }
-    var batch = _journal[hash];
-    var sessionId = batch?.sessionId;
-    BrainbaseOfflineStatus? existingStatus;
-    if (sessionId != null) {
-      // Always check the server before presign. A closed session must be
-      // finalized/reconciled, never sent another presign request.
-      existingStatus = await fetchStatus(sessionId);
-      if (existingStatus.isTranscribed) return sessionId;
-      _validateResumableStatus(existingStatus);
-      if (existingStatus.status.toLowerCase() != 'open') {
-        await _finalize(sessionId);
-        return sessionId;
+    final existingBatch = _journal[hash];
+    final _JournalBatch activeBatch;
+    if (existingBatch != null) {
+      // Always check live server state before presign or finalize. Completed
+      // and in-progress sessions never re-upload; failed or expired open
+      // sessions rotate atomically to a fresh session before uploading chunk 0.
+      final existingStatus = await fetchStatus(existingBatch.sessionId);
+      final decision = decideBrainbaseSessionAction(
+        serverStatus: existingStatus.status,
+        serverCreatedAt: existingStatus.createdAt,
+        serverTime: existingStatus.serverTime,
+        localCreatedAt: existingBatch.createdAt,
+        localNow: _clock(),
+        resyncCount: existingBatch.resyncCount,
+        maxOpenSessionAge: maxOpenSessionAge,
+        maxAutoResyncAttempts: maxAutoResyncAttempts,
+        allowExhaustedReset: resetResyncLimit,
+      );
+      switch (decision.action) {
+        case BrainbaseSessionAction.alreadyTranscribed:
+        case BrainbaseSessionAction.waitInProgress:
+          return existingBatch.sessionId;
+        case BrainbaseSessionAction.resumeOpen:
+          activeBatch = existingBatch;
+          break;
+        case BrainbaseSessionAction.rotateNewSession:
+          final created = await _createSession(
+            metadata.first,
+            conversationId,
+            _chunkDurationSeconds(metadata.first, firstFrameCount),
+          );
+          final rotated = _JournalBatch(
+            sessionId: created.sessionId,
+            completedSequences: <int>{},
+            createdAt: created.createdAt,
+            resyncCount: resetResyncLimit ? 1 : existingBatch.resyncCount + 1,
+          );
+          _journal[hash] = rotated;
+          if (originalHash != hash && _journal.containsKey(originalHash)) {
+            _journal[originalHash] = rotated;
+          }
+          await _saveJournal();
+          activeBatch = rotated;
+          break;
+        case BrainbaseSessionAction.exhausted:
+          throw BrainbaseResyncLimitExceededException(decision.reason ?? brainbaseFailedLimitReachedReason);
+        case BrainbaseSessionAction.unknownState:
+          throw BrainbaseOfflineSyncException(decision.reason ?? 'cannot resume session in unknown state');
       }
     } else {
-      final durationSeconds = math
-          .max(
-            _minimumChunkDurationSeconds,
-            (firstFrameCount * metadata.first.frameSize / metadata.first.sampleRate).round(),
-          )
-          .toInt();
-      sessionId = await _createSession(metadata.first, conversationId, durationSeconds);
-      batch = _JournalBatch(sessionId: sessionId, completedSequences: <int>{});
-      _journal[hash] = batch;
+      final created = await _createSession(
+        metadata.first,
+        conversationId,
+        _chunkDurationSeconds(metadata.first, firstFrameCount),
+      );
+      activeBatch = _JournalBatch(
+        sessionId: created.sessionId,
+        completedSequences: <int>{},
+        createdAt: created.createdAt,
+        resyncCount: 0,
+      );
+      _journal[hash] = activeBatch;
       await _saveJournal();
     }
 
-    final completed = <int>{...?batch?.completedSequences};
+    final sessionId = activeBatch.sessionId;
+    final completed = <int>{...activeBatch.completedSequences};
     final stopwatch = Stopwatch()..start();
     var sentBytes = 0;
     for (var sequence = 0; sequence < metadata.length; sequence++) {
@@ -301,7 +375,7 @@ class BrainbaseOfflineSync {
       }
       await _complete(sessionId, sequence);
       completed.add(sequence);
-      batch!.completedSequences = completed;
+      activeBatch.completedSequences = completed;
       await _saveJournal();
       sentBytes += item.byteLength;
       _reportProgress(onProgress, sentBytes, totalBytes, stopwatch);
@@ -312,6 +386,15 @@ class BrainbaseOfflineSync {
     // makes a lost finalize response retryable without creating a new session.
     await _finalize(sessionId);
     return sessionId;
+  }
+
+  int _chunkDurationSeconds(_RecordingMetadata first, int firstFrameCount) {
+    return math
+        .max(
+          _minimumChunkDurationSeconds,
+          (firstFrameCount * first.frameSize / first.sampleRate).round(),
+        )
+        .toInt();
   }
 
   Future<_RecordingMetadata> _parseMetadata(File file) async {
@@ -457,7 +540,7 @@ class BrainbaseOfflineSync {
     return output.value.toString();
   }
 
-  Future<String> _createSession(
+  Future<({String sessionId, DateTime createdAt})> _createSession(
     _RecordingMetadata first,
     String? conversationId,
     int chunkDurationSeconds,
@@ -487,7 +570,9 @@ class BrainbaseOfflineSync {
     if (sessionId is! String || sessionId.isEmpty) {
       throw BrainbaseOfflineSyncException('create upload session response omitted sessionId', cause: body);
     }
-    return sessionId;
+    final createdAtValue = _stringValue(body, const ['createdAt', 'created_at']);
+    final createdAt = (createdAtValue == null ? null : DateTime.tryParse(createdAtValue)?.toUtc()) ?? _clock().toUtc();
+    return (sessionId: sessionId, createdAt: createdAt);
   }
 
   Future<Map<String, dynamic>> _presign({
@@ -571,7 +656,7 @@ class BrainbaseOfflineSync {
     try {
       final response = await send().timeout(timeout);
       if (response.statusCode == 401 || response.statusCode == 403) {
-        _authFailureUntil = DateTime.now().add(authFailureCooldown);
+        _authFailureUntil = _clock().add(authFailureCooldown);
         _authFailureStatus = response.statusCode;
       }
       if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -614,6 +699,7 @@ class BrainbaseOfflineSync {
   BrainbaseOfflineStatus _parseStatus(
     Map<String, dynamic> body, {
     required int httpStatus,
+    DateTime? serverTime,
   }) {
     final session = _asMap(body['session']) ?? body;
     final id = _stringValue(session, const ['id', 'sessionId', 'session_id']);
@@ -632,11 +718,14 @@ class BrainbaseOfflineSync {
         .whereType<String>()
         .where((text) => text.trim().isNotEmpty)
         .join('\n');
+    final createdAtValue = _stringValue(session, const ['createdAt', 'created_at']);
     final recordedAtValue = _stringValue(session, const ['recordedAt', 'recorded_at']);
     return BrainbaseOfflineStatus(
       sessionId: id,
       status: status,
       chunkCount: chunkCount,
+      createdAt: createdAtValue == null ? null : DateTime.tryParse(createdAtValue)?.toUtc(),
+      serverTime: serverTime,
       recordedAt: recordedAtValue == null ? null : DateTime.tryParse(recordedAtValue),
       transcript: transcript,
       conversationId: _stringValue(session, const ['sourceConversationId', 'source_conversation_id']),
@@ -644,25 +733,12 @@ class BrainbaseOfflineSync {
     );
   }
 
-  void _validateResumableStatus(BrainbaseOfflineStatus status) {
-    if (status.status.toLowerCase() == 'open') return;
-    // Once a session has left open state, presign is rejected by the Worker.
-    // Let finalize be retried for known lifecycle states and fail loudly for
-    // an unknown state so the journal is retained for inspection.
-    const closed = <String>{
-      'queued',
-      'ready_for_transcription',
-      'transcribing',
-      'processing',
-      'finalizing',
-      'finalized',
-      'failed',
-      'completed',
-    };
-    if (!closed.contains(status.status.toLowerCase())) {
-      throw BrainbaseOfflineSyncException(
-        'cannot resume session in unknown state',
-      );
+  static DateTime? _parseHttpDate(String? value) {
+    if (value == null || value.trim().isEmpty) return null;
+    try {
+      return HttpDate.parse(value.trim()).toUtc();
+    } catch (_) {
+      return null;
     }
   }
 
@@ -693,9 +769,24 @@ class BrainbaseOfflineSync {
         if (sessionId is! String || sessionId.isEmpty || sequenceList is! List) {
           throw const FormatException('invalid journal batch fields');
         }
+        final rawCreatedAt = value['createdAt'];
+        if (rawCreatedAt != null && rawCreatedAt is! String) {
+          throw const FormatException('invalid journal batch createdAt');
+        }
+        final createdAt = rawCreatedAt is String ? DateTime.tryParse(rawCreatedAt)?.toUtc() : null;
+        final rawResyncCount = value['resyncCount'];
+        var resyncCount = 0;
+        if (rawResyncCount != null) {
+          if (rawResyncCount is! num || rawResyncCount < 0) {
+            throw const FormatException('invalid journal batch resyncCount');
+          }
+          resyncCount = rawResyncCount.toInt();
+        }
         _journal[entry.key] = _JournalBatch(
           sessionId: sessionId,
           completedSequences: sequenceList.whereType<num>().map((value) => value.toInt()).toSet(),
+          createdAt: createdAt,
+          resyncCount: resyncCount,
         );
       }
     } catch (error) {
@@ -713,6 +804,8 @@ class BrainbaseOfflineSync {
           entry.key: {
             'sessionId': entry.value.sessionId,
             'completedSequences': entry.value.completedSequences.toList()..sort(),
+            if (entry.value.createdAt != null) 'createdAt': entry.value.createdAt!.toUtc().toIso8601String(),
+            if (entry.value.resyncCount > 0) 'resyncCount': entry.value.resyncCount,
           },
       },
     });
@@ -723,8 +816,8 @@ class BrainbaseOfflineSync {
 
   void _throwAuthCooldownIfActive(String operation) {
     final until = _authFailureUntil;
-    if (until == null || DateTime.now().isAfter(until)) return;
-    final seconds = math.max(1, until.difference(DateTime.now()).inSeconds);
+    if (until == null || _clock().isAfter(until)) return;
+    final seconds = math.max(1, until.difference(_clock()).inSeconds);
     throw BrainbaseOfflineSyncException(
       '$operation skipped after recent authentication failure',
       statusCode: _authFailureStatus,
@@ -825,10 +918,17 @@ class _RecordingMetadata {
 }
 
 class _JournalBatch {
-  _JournalBatch({required this.sessionId, required this.completedSequences});
+  _JournalBatch({
+    required this.sessionId,
+    required this.completedSequences,
+    this.createdAt,
+    this.resyncCount = 0,
+  });
 
   final String sessionId;
   Set<int> completedSequences;
+  final DateTime? createdAt;
+  final int resyncCount;
 }
 
 class _DigestSink implements Sink<Digest> {

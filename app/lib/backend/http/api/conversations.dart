@@ -653,6 +653,18 @@ class SyncRateLimitedException implements Exception {
   String toString() => 'SyncRateLimitedException(kind=$kind, retryAfter=$retryAfterSeconds)';
 }
 
+/// Thrown when automatic Cloudflare session rotations have exhausted the
+/// configured retry cap. The local audio file is preserved and the recording
+/// is isolated in the failed list with [reason] until a deliberate manual retry.
+class SyncResyncLimitExceededException implements Exception {
+  const SyncResyncLimitExceededException(this.reason);
+
+  final String reason;
+
+  @override
+  String toString() => 'SyncResyncLimitExceededException: $reason';
+}
+
 /// Thrown when the server permanently refuses a recording because its capture
 /// time is older than the automatic-recovery window (HTTP 422
 /// `backfill_lookback_exceeded`). No amount of retrying can make this upload
@@ -733,6 +745,7 @@ Future<UploadFilesResult> uploadLocalFilesV2(
   Geolocation? geolocation,
   BrainbaseOfflineSync? brainbaseClient,
   WalRejectionHandler? onRejected,
+  bool resetResyncLimit = false,
 }) async {
   assertWalSyncFilesAreFramedBins(files.map((file) => file.path));
   final cloudflare = brainbaseClient ?? brainbaseOfflineSync;
@@ -743,8 +756,12 @@ Future<UploadFilesResult> uploadLocalFilesV2(
         onRejected: onRejected,
         onProgress: onUploadProgress,
         conversationId: conversationId,
+        resetResyncLimit: resetResyncLimit,
       );
       return UploadFilesResult.queued('cloudflare:$sessionId');
+    } on BrainbaseResyncLimitExceededException catch (error) {
+      Logger.debug(error.diagnostic);
+      throw SyncResyncLimitExceededException(error.diagnostic);
     } on BrainbaseOfflineSyncException catch (error) {
       if (error.statusCode == 429) {
         throw SyncRateLimitedException(
@@ -833,7 +850,9 @@ class SyncJobFetch {
 final BrainbaseOfflineSync? brainbaseOfflineSync = BrainbaseOfflineSync.fromEnvironment();
 
 /// Cloudflare's canonical transcription acknowledgement is independent of
-/// transcript text: silence is a valid completed recording. Unknown states and
+/// transcript text: silence is a valid completed recording. `failed` is
+/// surfaced as a terminal retryable job failure so the reconciler reverts the
+/// WALs and lets the uploader rotate to a fresh session. Unknown states and
 /// mismatched identities must never clear a retained WAL or trigger re-upload.
 @visibleForTesting
 SyncJobFetch mapBrainbaseSyncJobStatus(
@@ -845,15 +864,42 @@ SyncJobFetch mapBrainbaseSyncJobStatus(
   if (jobId != 'cloudflare:$sessionId' || sessionId.isEmpty || chunkCount < 0) {
     return const SyncJobFetch(SyncJobFetchOutcome.transient);
   }
-  final completed = status == 'transcribed';
+  final normalized = status.trim().toLowerCase();
+  if (normalized == 'transcribed') {
+    return SyncJobFetch(
+      SyncJobFetchOutcome.ok,
+      SyncJobStatusResponse(
+        jobId: jobId,
+        status: 'completed',
+        totalSegments: chunkCount,
+        processedSegments: chunkCount,
+        successfulSegments: chunkCount,
+      ),
+    );
+  }
+  if (normalized == 'failed') {
+    return SyncJobFetch(
+      SyncJobFetchOutcome.ok,
+      SyncJobStatusResponse(
+        jobId: jobId,
+        status: 'failed',
+        totalSegments: chunkCount,
+        processedSegments: 0,
+        successfulSegments: 0,
+        failedSegments: chunkCount,
+        error: brainbaseFailedReason,
+        reasonCode: brainbaseSessionFailedReasonCode,
+      ),
+    );
+  }
   return SyncJobFetch(
     SyncJobFetchOutcome.ok,
     SyncJobStatusResponse(
       jobId: jobId,
-      status: completed ? 'completed' : 'processing',
+      status: 'processing',
       totalSegments: chunkCount,
-      processedSegments: completed ? chunkCount : 0,
-      successfulSegments: completed ? chunkCount : 0,
+      processedSegments: 0,
+      successfulSegments: 0,
     ),
   );
 }

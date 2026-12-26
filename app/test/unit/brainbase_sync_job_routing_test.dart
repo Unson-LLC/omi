@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:omi/services/brainbase_ingest/brainbase_offline_sync.dart';
+import 'package:omi/services/wals/local_wal_sync.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:omi/backend/http/api/conversations.dart';
 
@@ -9,8 +10,13 @@ class _UploadClient implements BrainbaseOfflineSync {
   final BrainbaseOfflineSyncException? error;
 
   @override
-  Future<String> upload(List<File> files,
-      {WalRejectionHandler? onRejected, BrainbaseOfflineUploadProgress? onProgress, String? conversationId}) async {
+  Future<String> upload(
+    List<File> files, {
+    WalRejectionHandler? onRejected,
+    BrainbaseOfflineUploadProgress? onProgress,
+    String? conversationId,
+    bool resetResyncLimit = false,
+  }) async {
     if (error != null) throw error!;
     return 'session-1';
   }
@@ -64,7 +70,44 @@ void main() {
     expect(result.status!.successfulSegments, 1);
   });
 
-  for (final status in ['open', 'queued', 'transcribing', 'failed', 'unknown', 'completed']) {
+  test('resync limit exception maps to SyncResyncLimitExceededException with safe reason', () async {
+    final client = _UploadClient(
+      error: BrainbaseResyncLimitExceededException(brainbaseFailedLimitReachedReason),
+    );
+    await expectLater(
+      uploadLocalFilesV2([File('audio_omi_opus_16000_1_fs160_1700000000.bin')], brainbaseClient: client),
+      throwsA(
+        isA<SyncResyncLimitExceededException>().having(
+          (error) => error.reason,
+          'reason',
+          brainbaseFailedLimitReachedReason,
+        ),
+      ),
+    );
+  });
+
+  test('failed Cloudflare session maps to retryable terminal failure even with zero chunks', () {
+    final result = mapBrainbaseSyncJobStatus(
+      jobId,
+      sessionId: 'session-1',
+      status: 'failed',
+      chunkCount: 0,
+    );
+    expect(result.outcome, SyncJobFetchOutcome.ok);
+    final status = result.status!;
+    expect(status.status, 'failed');
+    expect(status.isTerminal, isTrue);
+    expect(status.isSuccess, isFalse);
+    expect(status.reasonCode, brainbaseSessionFailedReasonCode);
+    expect(syncJobIsBackendBusy(status), isFalse);
+    expect(syncJobFailureIsPermanent(status), isFalse);
+    expect(
+      syncJobTerminalPolicy(status: status.status, isTerminal: status.isTerminal),
+      SyncJobTerminalPolicy.retry,
+    );
+  });
+
+  for (final status in ['open', 'queued', 'transcribing', 'unknown', 'completed']) {
     test('$status cannot acknowledge or re-arm an existing Cloudflare job', () {
       final result = mapBrainbaseSyncJobStatus(
         jobId,

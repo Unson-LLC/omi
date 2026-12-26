@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "FC-expired-upload-session-unrecoverable",
+  "violated_contract": "An offline upload session whose server-side transcription failed or whose raw R2 audio has reached or approached its 24-hour retention limit must not be collapsed into processing or finalized on the closed/expired session; it must rotate atomically into a bounded replacement session while preserving local audio and preventing duplicate registration on completed or in-progress sessions.",
+  "canonical_prevention": "Route server status and R2 retention expiry through one pure statechart policy before presign or finalize, map server failed distinctly from processing in job reconciliation, atomically persist rotated session identity and resync count before chunk 0, and cap automatic rotations with a sanitized failure reason.",
+  "canonical_prevention_artifact": [
+    "app/lib/services/brainbase_ingest/brainbase_resync_policy.dart",
+    "app/test/services/brainbase_ingest/brainbase_resync_policy_test.dart",
+    "app/test/unit/brainbase_wal_reconciliation_test.dart"
+  ],
+  "evidence_prs": [],
+  "scope_hints": [
+    "app/lib/backend/http/api/conversations.dart",
+    "app/lib/services/brainbase_ingest/",
+    "app/lib/services/wals/"
+  ],
+  "status": "open"
+}
