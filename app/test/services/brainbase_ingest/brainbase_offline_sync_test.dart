@@ -331,7 +331,10 @@ void main() {
       await File('${directory.path}/journal.json').writeAsString(jsonEncode({
         'version': 1,
         'batches': {
-          key: {'sessionId': 'existing-session', 'completedSequences': [0]},
+          key: {
+            'sessionId': 'existing-session',
+            'completedSequences': [0],
+          },
         },
       }));
       final requests = <String>[];
