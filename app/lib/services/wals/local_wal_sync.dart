@@ -12,6 +12,8 @@ import 'package:omi/backend/schema/bt_device/bt_device.dart';
 import 'package:omi/backend/schema/conversation.dart';
 import 'package:omi/backend/schema/geolocation.dart';
 import 'package:omi/services/audio_sources/audio_source.dart';
+import 'package:omi/services/brainbase_ingest/brainbase_resync_policy.dart';
+import 'package:omi/services/wals/brainbase_wal_recovery.dart';
 import 'package:omi/services/wals/wal.dart';
 import 'package:omi/services/wals/wal_interfaces.dart';
 import 'package:omi/services/wals/sync_rate_limiter.dart';
@@ -820,67 +822,28 @@ class LocalWalSyncImpl implements LocalWalSync {
   Future<SyncLocalFilesResponse?> syncLiveCaptureOnly({IWalSyncProgressListener? progress}) =>
       _syncAll(progress: progress, liveCaptureOnly: true);
 
-  // A new recording can push a member of an old five-file batch into the
-  // next batch. Only an exact v1 content hash can prove the original group.
-  Future<void> _restoreOfflineGroups(List<Wal> pending) async {
-    final client = _uploadGate.brainbaseClient;
-    if (client == null || pending.length < 2) return;
-    final groups = <(String?, String?), List<Wal>>{};
-    for (final wal in pending) {
-      if (wal.offlineBatchHash != null) continue;
-      (groups[(wal.conversationId, _walLocationBatchKey(wal))] ??= []).add(wal);
-    }
-    for (final group in groups.values) {
-      group.sort((a, b) => b.timerStart.compareTo(a.timerStart));
-      final files = <File?>[];
-      final empty = <int>[];
-      for (final wal in group) {
-        final path = await Wal.getFilePath(wal.filePath);
-        final file = path == null ? null : File(path);
-        final stat = await file?.stat();
-        if (stat?.type == FileSystemEntityType.file && stat?.size == 0) empty.add(files.length);
-        files.add(stat?.type == FileSystemEntityType.file ? file : null);
-      }
-      for (final index in empty) {
-        if (group[index].offlineBatchHash != null) continue;
-        search:
-        for (var start = max(0, index - _syncUploadBatchLimit + 1); start < index; start++) {
-          for (var end = min(start + _syncUploadBatchLimit, group.length); end > index; end--) {
-            final members = group.sublist(start, end);
-            if (members.any((wal) => wal.offlineBatchHash != null)) continue;
-            final window = files.sublist(start, end).whereType<File>().toList();
-            if (window.length != members.length) continue;
-            final hash = await client.journalKeyFor(window, members.first.conversationId);
-            if (hash == null) continue;
-            for (final wal in members) {
-              wal.offlineBatchHash = hash;
-            }
-            break search;
-          }
-        }
-      }
-    }
-  }
+  Future<void> _restoreOfflineGroups(List<Wal> pending) => restoreBrainbaseOfflineGroups(
+        client: _uploadGate.brainbaseClient,
+        pending: pending,
+        batchLimit: _syncUploadBatchLimit,
+        locationKeyOf: _walLocationBatchKey,
+      );
 
   Future<void> _recordRejected(
       int generation, List<Wal> members, List<File> files, Map<String, String> rejected, String hash) async {
     if (!_isCurrent(generation)) throw StateError('WAL session changed');
-    for (var i = 0; i < members.length; i++) {
-      final reason = rejected[files[i].path];
-      if (reason == null) {
-        members[i].offlineBatchHash = hash;
-      } else {
-        members[i].markCorrupted(reason: reason);
-        DebugLogManager.logWarning('validate audio WAL failed', {'reason': reason});
-      }
-    }
+    applyBrainbaseRejectedWals(members: members, files: files, rejected: rejected, batchHash: hash);
     await _saveWalsToFile(generation);
     _notifyUpdated(generation);
     if (!_isCurrent(generation)) throw StateError('WAL session changed');
   }
 
-  Future<SyncLocalFilesResponse?> _syncAll(
-      {IWalSyncProgressListener? progress, required bool liveCaptureOnly, String? onlyBatch}) async {
+  Future<SyncLocalFilesResponse?> _syncAll({
+    IWalSyncProgressListener? progress,
+    required bool liveCaptureOnly,
+    String? onlyBatch,
+    bool resetResyncLimit = false,
+  }) async {
     final generation = _sessionGeneration;
     await _flush(generation);
     if (!_isCurrent(generation)) return null;
@@ -1049,11 +1012,12 @@ class LocalWalSyncImpl implements LocalWalSync {
         // wait for server-side processing here; the reconciler resolves the
         // job_id later. Only WALs that actually became files (batchWals) are
         // mutated — corrupted ones already short-circuited above.
-        final expected = batch.first.offlineBatchHash;
-        final client = _uploadGate.brainbaseClient;
-        if (client != null && expected != null && await client.batchKey(files, batchConversationId) != expected) {
-          throw StateError('Cloudflare resume upload session failed (WAL group changed)');
-        }
+        await assertBrainbaseBatchUnchanged(
+          client: _uploadGate.brainbaseClient,
+          expectedHash: batch.first.offlineBatchHash,
+          files: files,
+          conversationId: batchConversationId,
+        );
         final result = await _uploadGate.upload(
           files,
           onRejected: (rejected, hash) async {
@@ -1064,6 +1028,7 @@ class LocalWalSyncImpl implements LocalWalSync {
           conversationId: batchWals.first.conversationId,
           claimLiveCapture: claimLiveCapture,
           geolocation: batchWals.first.geolocation,
+          resetResyncLimit: resetResyncLimit,
         );
 
         if (result.completed != null) {
@@ -1077,6 +1042,7 @@ class LocalWalSyncImpl implements LocalWalSync {
           );
           for (final wal in batchWals) {
             wal.status = WalStatus.synced;
+            wal.syncFailureReason = null;
             wal.isSyncing = false;
             wal.syncStartedAt = null;
             wal.syncEtaSeconds = null;
@@ -1092,6 +1058,7 @@ class LocalWalSyncImpl implements LocalWalSync {
             wal.status = WalStatus.uploaded;
             wal.jobId = result.jobId;
             wal.uploadedAt = now;
+            wal.syncFailureReason = null;
             wal.isSyncing = false;
             wal.syncStartedAt = null;
             wal.syncEtaSeconds = null;
@@ -1125,6 +1092,9 @@ class LocalWalSyncImpl implements LocalWalSync {
         await _saveWalsToFile(generation);
         _notifyUpdated(generation);
         break;
+      } on SyncResyncLimitExceededException catch (error) {
+        await _handleResyncLimitExceeded(generation, batchWals, error.reason);
+        continue;
       } on SyncRecoveryWindowExceededException {
         // Clear the in-flight flag on the whole batch first: the members the
         // rejection does NOT prove too old stay `miss` and must not be left
@@ -1197,13 +1167,20 @@ class LocalWalSyncImpl implements LocalWalSync {
     await _restoreOfflineGroups(_wals.where(isAutoUploadEligible).toList());
     if (!_isCurrent(generation)) return null;
     if (walToSync.offlineBatchHash != null && walToSync.status == WalStatus.miss) {
-      return _syncAll(progress: progress, liveCaptureOnly: false, onlyBatch: walToSync.offlineBatchHash);
+      resetBrainbaseManualRetryBatch(_wals, walToSync.offlineBatchHash!);
+      return _syncAll(
+        progress: progress,
+        liveCaptureOnly: false,
+        onlyBatch: walToSync.offlineBatchHash,
+        resetResyncLimit: true,
+      );
     }
     // A deliberate single-recording retry is a fresh start, so it restores the
     // auto-upload budget a previous failure spent. It costs at most one extra
     // upload for a permanently refused recording: the reconciler spends the
     // whole budget again on the same verdict.
     walToSync.retryCount = 0;
+    walToSync.syncFailureReason = null;
 
     var resp = SyncLocalFilesResponse(newConversationIds: [], updatedConversationIds: []);
 
@@ -1272,6 +1249,7 @@ class LocalWalSyncImpl implements LocalWalSync {
         conversationId: walToSync.conversationId,
         claimLiveCapture: claimLiveCapture,
         geolocation: walToSync.geolocation,
+        resetResyncLimit: true,
       );
 
       if (result.completed != null) {
@@ -1283,6 +1261,7 @@ class LocalWalSyncImpl implements LocalWalSync {
           ),
         );
         walToSync.status = WalStatus.synced;
+        walToSync.syncFailureReason = null;
         walToSync.isSyncing = false;
         walToSync.syncStartedAt = null;
         walToSync.syncEtaSeconds = null;
@@ -1293,6 +1272,7 @@ class LocalWalSyncImpl implements LocalWalSync {
         walToSync.status = WalStatus.uploaded;
         walToSync.jobId = result.jobId;
         walToSync.uploadedAt = now;
+        walToSync.syncFailureReason = null;
         walToSync.isSyncing = false;
         walToSync.syncStartedAt = null;
         walToSync.syncEtaSeconds = null;
@@ -1316,6 +1296,9 @@ class LocalWalSyncImpl implements LocalWalSync {
       walToSync.syncEtaSeconds = null;
       await _saveWalsToFile(generation);
       _notifyUpdated(generation);
+      return resp;
+    } on SyncResyncLimitExceededException catch (error) {
+      await _handleResyncLimitExceeded(generation, [walToSync], error.reason);
       return resp;
     } on SyncRecoveryWindowExceededException {
       // Terminal: older than the server's automatic-recovery window. A manual
@@ -1345,6 +1328,13 @@ class LocalWalSyncImpl implements LocalWalSync {
 
     if (_isCurrent(generation)) progress?.onWalSyncedProgress(1.0);
     return resp;
+  }
+
+  Future<void> _handleResyncLimitExceeded(int generation, List<Wal> wals, String reason) async {
+    final now = _now().millisecondsSinceEpoch ~/ 1000;
+    applyBrainbaseResyncLimitExceeded(batchWals: wals, reason: reason, nowSeconds: now);
+    await _saveWalsToFile(generation);
+    _notifyUpdated(generation);
   }
 
   /// Retires the recordings a `backfill_lookback_exceeded` rejection proves the
@@ -1479,6 +1469,7 @@ class LocalWalSyncImpl implements LocalWalSync {
                 changed = true;
                 w.status = WalStatus.synced;
                 w.jobId = null;
+                w.syncFailureReason = null;
                 if (_isCurrent(generation)) listener.onWalSynced(w);
               }
             } else {
@@ -1529,6 +1520,13 @@ class LocalWalSyncImpl implements LocalWalSync {
                   'permanentInput': permanentInput,
                   'retryCountBumped': !capacityLimited,
                 });
+              }
+              if (s.reasonCode == brainbaseSessionFailedReasonCode) {
+                await finalizeFailedBrainbaseReconcile(
+                  client: _uploadGate.brainbaseClient,
+                  members: members,
+                  locationKeyOf: _walLocationBatchKey,
+                );
               }
             }
             break;

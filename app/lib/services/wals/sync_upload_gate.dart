@@ -155,6 +155,7 @@ class SyncUploadGate {
     bool claimLiveCapture = false,
     Geolocation? geolocation,
     WalRejectionHandler? onRejected,
+    bool resetResyncLimit = false,
   }) async {
     await _uploadMutex.acquire();
     try {
@@ -193,13 +194,16 @@ class SyncUploadGate {
 
       try {
         final result = brainbaseClient != null
-            ? await uploadLocalFilesV2(files,
+            ? await uploadLocalFilesV2(
+                files,
                 brainbaseClient: brainbaseClient,
                 onRejected: onRejected,
                 onUploadProgress: onUploadProgress,
                 conversationId: conversationId,
                 claimLiveCapture: claimLiveCapture,
-                geolocation: geolocation)
+                geolocation: geolocation,
+                resetResyncLimit: resetResyncLimit,
+              )
             : await _uploader(
                 files,
                 onUploadProgress: onUploadProgress,

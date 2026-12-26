@@ -15,7 +15,8 @@ export 'package:omi/backend/http/api/conversations.dart'
         SyncJobFetchOutcome,
         SyncRateLimitedException,
         SyncRateLimitKind,
-        SyncRecoveryWindowExceededException;
+        SyncRecoveryWindowExceededException,
+        SyncResyncLimitExceededException;
 
 abstract class IWalSyncProgressListener {
   void onWalSyncedProgress(

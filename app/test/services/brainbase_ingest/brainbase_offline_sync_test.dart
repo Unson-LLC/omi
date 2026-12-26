@@ -315,7 +315,298 @@ void main() {
     expect(await resumed.upload([file]), 'session-closed');
     expect(getCalls, 1);
     expect(presignCalls, 1);
-    expect(finalizeCalls, 2);
+    expect(finalizeCalls, 1);
+  });
+
+  for (final inProgressStatus in ['queued', 'transcribing', 'transcribed']) {
+    test('does not create a new session, presign, or finalize when server status is $inProgressStatus', () async {
+      final directory = await Directory.systemTemp.createTemp('brainbase_wait_${inProgressStatus}_');
+      addTearDown(() => directory.delete(recursive: true));
+      final file = await _writePcmWal(directory, timestampMilliseconds: 1700000000000);
+      final key = await BrainbaseOfflineSync(
+        baseUrl: 'https://ingest.test',
+        token: 'test-token',
+        journalDirectory: directory,
+      ).batchKey([file], null);
+      await File('${directory.path}/journal.json').writeAsString(jsonEncode({
+        'version': 1,
+        'batches': {
+          key: {'sessionId': 'existing-session', 'completedSequences': [0]},
+        },
+      }));
+      final requests = <String>[];
+      final sync = BrainbaseOfflineSync(
+        baseUrl: 'https://ingest.test',
+        token: 'test-token',
+        journalDirectory: directory,
+        clock: () => DateTime.utc(2026, 12, 28, 0, 0),
+        client: MockClient((request) async {
+          requests.add('${request.method} ${request.url.path}');
+          if (request.method == 'GET' && request.url.path == '/v1/transcript-sessions/existing-session') {
+            return _json({
+              'session': {
+                'id': 'existing-session',
+                'status': inProgressStatus,
+                'created_at': '2026-12-26T00:00:00.000Z',
+                'chunk_count': 1,
+              },
+              'chunks': const <dynamic>[],
+            });
+          }
+          throw StateError('unexpected ${request.method} ${request.url}');
+        }),
+      );
+
+      expect(await sync.upload([file]), 'existing-session');
+      expect(requests, ['GET /v1/transcript-sessions/existing-session']);
+    });
+  }
+
+  test('rotates a failed session to a fresh session and survives mid-resync crash without creating a second session',
+      () async {
+    final directory = await Directory.systemTemp.createTemp('brainbase_failed_crash_');
+    addTearDown(() => directory.delete(recursive: true));
+    final files = [
+      for (var i = 0; i < 5; i++) await _writePcmWal(directory, timestampMilliseconds: 1700000000000 - i * 60000),
+    ];
+    final key = await BrainbaseOfflineSync(
+      baseUrl: 'https://ingest.test',
+      token: 'test-token',
+      journalDirectory: directory,
+    ).batchKey(files, null);
+    await File('${directory.path}/journal.json').writeAsString(jsonEncode({
+      'version': 1,
+      'batches': {
+        key: {
+          'sessionId': '56f957b6',
+          'completedSequences': [0, 1, 2, 3, 4],
+        },
+      },
+    }));
+
+    final now = DateTime.utc(2026, 12, 27, 14, 0);
+    var createdCount = 0;
+    var crashOnChunk2 = true;
+    final requests = <String>[];
+    BrainbaseOfflineSync newClient() => BrainbaseOfflineSync(
+          baseUrl: 'https://ingest.test',
+          token: 'test-token',
+          journalDirectory: directory,
+          clock: () => now,
+          client: MockClient((request) async {
+            requests.add('${request.method} ${request.url.path}');
+            if (request.method == 'GET' && request.url.path == '/v1/transcript-sessions/56f957b6') {
+              return _json({
+                'session': {'id': '56f957b6', 'status': 'failed', 'created_at': '2026-12-26T10:00:00.000Z'},
+                'chunks': const <dynamic>[],
+              });
+            }
+            if (request.method == 'GET' && request.url.path == '/v1/transcript-sessions/resync-1') {
+              return _json({
+                'session': {'id': 'resync-1', 'status': 'open', 'created_at': now.toIso8601String()},
+                'chunks': const <dynamic>[],
+              });
+            }
+            if (request.method == 'POST' && request.url.path == '/v1/upload-sessions') {
+              createdCount++;
+              return _json({'sessionId': 'resync-$createdCount', 'createdAt': now.toIso8601String()}, statusCode: 201);
+            }
+            if (request.method == 'POST' && request.url.path == '/v1/upload-sessions/resync-1/chunks/2/presign') {
+              if (crashOnChunk2) {
+                crashOnChunk2 = false;
+                throw const SocketException('simulated app crash mid-resync');
+              }
+            }
+            if (request.method == 'POST' && request.url.path.endsWith('/presign')) {
+              return _json({'putUrl': 'https://r2.test/chunk', 'alreadyUploaded': false});
+            }
+            if (request.method == 'PUT') return http.Response('', 200);
+            if (request.method == 'POST' && request.url.path.endsWith('/complete')) return _json({'ok': true});
+            if (request.method == 'POST' && request.url.path.endsWith('/finalize')) {
+              return _json({'ok': true, 'queued': true});
+            }
+            throw StateError('unexpected ${request.method} ${request.url}');
+          }),
+        );
+
+    // First attempt rotates 56f957b6 -> resync-1, uploads chunks 0..1, then crashes at chunk 2.
+    await expectLater(newClient().upload(files), throwsA(isA<BrainbaseOfflineSyncException>()));
+    expect(createdCount, 1);
+
+    // Restarted app reads persisted journal and continues resync-1 from chunk 2 without creating resync-2.
+    expect(await newClient().upload(files), 'resync-1');
+    expect(createdCount, 1);
+    expect(requests.where((r) => r.contains('56f957b6/finalize')), isEmpty);
+    expect(requests.where((r) => r.contains('56f957b6/chunks')), isEmpty);
+    expect(requests.where((r) => r == 'POST /v1/upload-sessions/resync-1/chunks/0/complete'), hasLength(1));
+    expect(requests.where((r) => r == 'POST /v1/upload-sessions/resync-1/chunks/1/complete'), hasLength(1));
+    expect(requests.where((r) => r == 'POST /v1/upload-sessions/resync-1/chunks/2/complete'), hasLength(1));
+    expect(requests.where((r) => r == 'POST /v1/upload-sessions/resync-1/chunks/3/complete'), hasLength(1));
+    expect(requests.where((r) => r == 'POST /v1/upload-sessions/resync-1/chunks/4/complete'), hasLength(1));
+    expect(requests.where((r) => r == 'POST /v1/upload-sessions/resync-1/finalize'), hasLength(1));
+  });
+
+  test('rotates expiring open session without finalizing old session and enforces auto-resync cap', () async {
+    final directory = await Directory.systemTemp.createTemp('brainbase_open_expiry_');
+    addTearDown(() => directory.delete(recursive: true));
+    final files = [
+      for (var i = 0; i < 4; i++) await _writePcmWal(directory, timestampMilliseconds: 1700000000000 - i * 60000),
+    ];
+    final key = await BrainbaseOfflineSync(
+      baseUrl: 'https://ingest.test',
+      token: 'test-token',
+      journalDirectory: directory,
+    ).batchKey(files, null);
+    await File('${directory.path}/journal.json').writeAsString(jsonEncode({
+      'version': 1,
+      'batches': {
+        key: {
+          'sessionId': '1209e024',
+          'completedSequences': [0, 1, 2, 3],
+        },
+      },
+    }));
+
+    var createdCount = 0;
+    final serverNow = DateTime.utc(2026, 12, 27, 12, 0); // 22h26m after 2026-12-26T13:34:00Z
+    final finalizedIds = <String>[];
+    final sync = BrainbaseOfflineSync(
+      baseUrl: 'https://ingest.test',
+      token: 'test-token',
+      journalDirectory: directory,
+      maxAutoResyncAttempts: 2,
+      // Intentionally skewed device clock (10h behind) to prove HTTP Date header is authoritative.
+      clock: () => serverNow.subtract(const Duration(hours: 10)),
+      client: MockClient((request) async {
+        if (request.method == 'GET') {
+          final id = request.url.pathSegments.last;
+          return http.Response(
+            jsonEncode({
+              'session': {
+                'id': id,
+                'status': 'open',
+                'created_at': '2026-12-26T13:34:00.000Z',
+                'chunk_count': 4,
+              },
+              'chunks': const <dynamic>[],
+            }),
+            200,
+            headers: {
+              'content-type': 'application/json',
+              'date': HttpDate.format(serverNow),
+            },
+          );
+        }
+        if (request.method == 'POST' && request.url.path == '/v1/upload-sessions') {
+          createdCount++;
+          return _json({'sessionId': 'fresh-$createdCount', 'createdAt': '2026-12-26T13:34:00.000Z'}, statusCode: 201);
+        }
+        if (request.method == 'POST' && request.url.path.endsWith('/presign')) {
+          return _json({'putUrl': 'https://r2.test/chunk', 'alreadyUploaded': false});
+        }
+        if (request.method == 'PUT') return http.Response('', 200);
+        if (request.method == 'POST' && request.url.path.endsWith('/complete')) return _json({'ok': true});
+        if (request.method == 'POST' && request.url.path.endsWith('/finalize')) {
+          finalizedIds.add(request.url.pathSegments[2]);
+          return _json({'ok': true, 'queued': true});
+        }
+        throw StateError('unexpected ${request.method} ${request.url}');
+      }),
+    );
+
+    // Rotation 1 & 2 succeed; old 1209e024 is never finalized.
+    expect(await sync.upload(files), 'fresh-1');
+    expect(await sync.upload(files), 'fresh-2');
+    expect(finalizedIds, ['fresh-1', 'fresh-2']);
+    expect(finalizedIds, isNot(contains('1209e024')));
+
+    // Rotation 3 hits maxAutoResyncAttempts (2) and fails without creating fresh-3.
+    await expectLater(
+      sync.upload(files),
+      throwsA(
+        isA<BrainbaseResyncLimitExceededException>().having(
+          (e) => e.diagnostic,
+          'diagnostic',
+          brainbaseExpiredLimitReachedReason,
+        ),
+      ),
+    );
+    expect(createdCount, 2);
+  });
+
+  test('keeps legacy and filtered journal keys aligned after rotating an expired open session with a zero-byte tail',
+      () async {
+    final directory = await Directory.systemTemp.createTemp('brainbase_legacy_expired_crash_');
+    addTearDown(() => directory.delete(recursive: true));
+    final files = [
+      for (var i = 0; i < 4; i++) await _writePcmWal(directory, timestampMilliseconds: 1700000000000 - i * 60000),
+    ];
+    await files.last.writeAsBytes([]);
+    final originalKey = await BrainbaseOfflineSync(
+      baseUrl: 'https://ingest.test',
+      token: 'test-token',
+      journalDirectory: directory,
+    ).batchKey(files, null);
+    await File('${directory.path}/journal.json').writeAsString(jsonEncode({
+      'version': 1,
+      'batches': {
+        originalKey: {
+          'sessionId': '2fb4b789',
+          'completedSequences': [0, 1, 2],
+        },
+      },
+    }));
+
+    final now = DateTime.utc(2026, 12, 27, 15, 0);
+    var created = 0;
+    var crashChunk1 = true;
+    BrainbaseOfflineSync newClient() => BrainbaseOfflineSync(
+          baseUrl: 'https://ingest.test',
+          token: 'test-token',
+          journalDirectory: directory,
+          clock: () => now,
+          client: MockClient((request) async {
+            if (request.method == 'GET' && request.url.path == '/v1/transcript-sessions/2fb4b789') {
+              return _json({
+                'session': {'id': '2fb4b789', 'status': 'open', 'created_at': '2026-12-26T13:34:00.000Z'},
+                'chunks': const <dynamic>[],
+              });
+            }
+            if (request.method == 'GET' && request.url.path == '/v1/transcript-sessions/rotated-1') {
+              return _json({
+                'session': {'id': 'rotated-1', 'status': 'open', 'created_at': now.toIso8601String()},
+                'chunks': const <dynamic>[],
+              });
+            }
+            if (request.method == 'POST' && request.url.path == '/v1/upload-sessions') {
+              created++;
+              return _json({'sessionId': 'rotated-$created', 'createdAt': now.toIso8601String()}, statusCode: 201);
+            }
+            if (request.method == 'POST' && request.url.path == '/v1/upload-sessions/rotated-1/chunks/1/presign') {
+              if (crashChunk1) {
+                crashChunk1 = false;
+                throw const SocketException('crash before WAL index update');
+              }
+            }
+            if (request.method == 'POST' && request.url.path.endsWith('/presign')) {
+              return _json({'putUrl': 'https://r2.test/chunk', 'alreadyUploaded': false});
+            }
+            if (request.method == 'PUT') return http.Response('', 200);
+            if (request.method == 'POST' && request.url.path.endsWith('/complete')) return _json({'ok': true});
+            if (request.method == 'POST' && request.url.path.endsWith('/finalize')) {
+              return _json({'ok': true, 'queued': true});
+            }
+            throw StateError('unexpected ${request.method} ${request.url}');
+          }),
+        );
+
+    // Crash after rotating 2fb4b789 -> rotated-1 and uploading chunk 0.
+    await expectLater(newClient().upload(files), throwsA(isA<BrainbaseOfflineSyncException>()));
+    expect(created, 1);
+
+    // Even if WAL index still contains the zero-byte tail on restart, journal stays consistent and finishes rotated-1.
+    expect(await newClient().upload(files), 'rotated-1');
+    expect(created, 1);
   });
 
   test('fetchStatus preserves an empty transcript and strips the legacy prefix', () async {

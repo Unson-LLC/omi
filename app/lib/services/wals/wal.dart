@@ -207,6 +207,9 @@ class Wal {
   int uploadedAt;
   String? corruptionReason;
 
+  /// Sanitized reason for the latest failed sync/resync attempt.
+  String? syncFailureReason;
+
   /// Preserve the filtered retry group if finalize fails or the app exits.
   String? offlineBatchHash;
 
@@ -265,6 +268,20 @@ class Wal {
     syncSpeedKBps = null;
   }
 
+  /// Marks automatic upload retries exhausted for this recording while
+  /// preserving the local audio file for deliberate manual retry.
+  void markAutoResyncExhausted({required String reason, required int nowSeconds}) {
+    status = WalStatus.miss;
+    jobId = null;
+    if (retryCount < walMaxAutoRetries) retryCount = walMaxAutoRetries;
+    lastRetryAt = nowSeconds;
+    syncFailureReason = reason;
+    isSyncing = false;
+    syncStartedAt = null;
+    syncEtaSeconds = null;
+    syncSpeedKBps = null;
+  }
+
   /// Marks this recording as permanently unreadable by the server's transcription
   /// job. Like [markOutsideRecoveryWindow] the local file is kept and only the
   /// sync attempt is terminal; the job id is dropped because it has been resolved.
@@ -303,6 +320,7 @@ class Wal {
     this.jobId,
     this.uploadedAt = 0,
     this.corruptionReason,
+    this.syncFailureReason,
     this.offlineBatchHash,
   }) : data = data ?? [] {
     frameSize = codec.getFrameSize();
@@ -337,6 +355,7 @@ class Wal {
       jobId: json['job_id'],
       uploadedAt: json['uploaded_at'] ?? 0,
       corruptionReason: json['corruption_reason'],
+      syncFailureReason: json['sync_failure_reason'],
       offlineBatchHash: json['offline_batch_hash'],
     );
   }
@@ -367,6 +386,7 @@ class Wal {
       'job_id': jobId,
       'uploaded_at': uploadedAt,
       if (corruptionReason != null) 'corruption_reason': corruptionReason,
+      if (syncFailureReason != null) 'sync_failure_reason': syncFailureReason,
       if (offlineBatchHash != null) 'offline_batch_hash': offlineBatchHash,
     };
   }
