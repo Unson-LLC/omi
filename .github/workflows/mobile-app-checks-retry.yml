@@ -18,7 +18,10 @@ name: Mobile App Checks Retry
 #   * Same-repository runs only; fork PR runs are ignored.
 #   * Only the latest head of the branch is retried (a superseded run is
 #     cancelled on purpose by the concurrency group and must stay cancelled).
-#   * Bounded: at most MAX_ATTEMPTS total attempts, with a growing pause.
+#   * Bounded: at most 6 attempts in total and only within 4 hours of the run's
+#     creation, with a growing pause (5/10/15/20/25 min) so a long macOS
+#     capacity exhaustion is waited out instead of burned through in minutes.
+#   * At most one retry job per run (concurrency group), never re-entrant.
 #   * Permissions are limited to `actions: write` (re-run) and `contents: read`.
 
 on:
@@ -30,16 +33,20 @@ permissions:
   actions: write
   contents: read
 
+concurrency:
+  group: mobile-app-checks-retry-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+  cancel-in-progress: false
+
 jobs:
   retry-unacquired-runner:
     name: Retry unacquired macOS runner
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 35
     if: >-
       github.event.workflow_run.conclusion != 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'pull_request') &&
-      github.event.workflow_run.run_attempt < 3
+      github.event.workflow_run.run_attempt < 6
     steps:
       - name: Re-run jobs that never got a runner
         env:
@@ -49,6 +56,7 @@ jobs:
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_CREATED_AT: ${{ github.event.workflow_run.created_at }}
         run: |
           set -euo pipefail
 
@@ -80,7 +88,20 @@ jobs:
             exit 0
           fi
 
-          delay=$((60 * RUN_ATTEMPT))
+          # Give up once the run is older than 4 hours (hard time bound).
+          age=$(( $(date +%s) - $(date -d "$RUN_CREATED_AT" +%s) ))
+          if [[ "$age" -gt 14400 ]]; then
+            echo "Run is older than 4h; giving up."
+            exit 0
+          fi
+
+          # Re-check right before the re-run too, after the pause below.
+          delay=$((300 * RUN_ATTEMPT))
           echo "Re-running failed jobs of run ${RUN_ID} (attempt ${RUN_ATTEMPT}) after ${delay}s."
           sleep "$delay"
+          current_sha="$(gh api "repos/${REPO}/commits/$(jq -rn --arg b "$HEAD_BRANCH" '$b|@uri')" --jq '.sha')"
+          if [[ "$current_sha" != "$HEAD_SHA" ]]; then
+            echo "Branch ${HEAD_BRANCH} moved on during the pause; not retrying."
+            exit 0
+          fi
           gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/rerun-failed-jobs"
