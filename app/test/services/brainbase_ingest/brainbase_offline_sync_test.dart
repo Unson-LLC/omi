@@ -2,12 +2,137 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:omi/services/brainbase_ingest/brainbase_offline_sync.dart';
 
 void main() {
+  test('uploads a healthy suffix after invalid leading and middle files with contiguous sequences', () async {
+    final directory = await Directory.systemTemp.createTemp('suffix_wal_');
+    addTearDown(() => directory.delete(recursive: true));
+    final files = [
+      for (var i = 0; i < 4; i++) await _writePcmWal(directory, timestampMilliseconds: 1700000000000 - i * 60000),
+    ];
+    await files.first.writeAsBytes([]);
+    await files[2].writeAsBytes([2, 0, 0, 0, 1]);
+    final paths = <String>[];
+    final rejected = <String, String>{};
+    final sync = BrainbaseOfflineSync(
+      baseUrl: 'https://ingest.test',
+      token: 'fixture',
+      journalDirectory: directory,
+      client: MockClient((request) async {
+        paths.add(request.url.path);
+        if (request.url.path.endsWith('/presign')) return _json({'alreadyUploaded': true});
+        if (request.url.path.endsWith('/complete')) return _json({'ok': true});
+        if (request.url.path.endsWith('/finalize')) return _json({'queued': true});
+        return _json({'sessionId': 'suffix'});
+      }),
+    );
+    expect(
+        await sync.upload(files, onRejected: (reasons, hash) async {
+          expect(paths, isEmpty);
+          rejected.addAll(reasons);
+        }),
+        'suffix');
+    expect(rejected, {files.first.path: 'empty audio WAL', files[2].path: 'invalid WAL frame length'});
+    expect(paths, [
+      '/v1/upload-sessions',
+      for (var i = 0; i < 2; i++) ...[
+        '/v1/upload-sessions/suffix/chunks/$i/presign',
+        '/v1/upload-sessions/suffix/chunks/$i/complete',
+      ],
+      '/v1/upload-sessions/suffix/finalize',
+    ]);
+  });
+
+  for (final count in [4, 3]) {
+    test('resumes original $count-chunk journal and retries finalize with clean files', () async {
+      final directory = await Directory.systemTemp.createTemp('legacy_wal_');
+      addTearDown(() => directory.delete(recursive: true));
+      final files = [
+        for (var i = 0; i < 5; i++) await _writePcmWal(directory, timestampMilliseconds: 1700000000000 - i * 60000),
+      ];
+      for (final file in files.skip(count)) {
+        await file.writeAsBytes([]);
+      }
+      final input = BytesBuilder()..add(utf8.encode('conversation:abc\n'));
+      for (final file in files) {
+        input.add(utf8.encode('file:${file.uri.pathSegments.last}:${await file.length()}\n'));
+        input.add(await file.readAsBytes());
+      }
+      final key = sha256.convert(input.takeBytes()).toString();
+      await File('${directory.path}/journal.json').writeAsString(jsonEncode({
+        'version': 1,
+        'batches': {
+          key: {'sessionId': 'old', 'completedSequences': List.generate(count, (i) => i)},
+        },
+      }));
+      final paths = <String>[];
+      BrainbaseOfflineSync restart() => BrainbaseOfflineSync(
+            baseUrl: 'https://ingest.test',
+            token: 'fixture',
+            journalDirectory: directory,
+            client: MockClient((request) async {
+              paths.add(request.url.path);
+              if (request.method == 'GET') {
+                return _json({
+                  'session': {'id': 'old', 'status': 'open', 'chunk_count': count}
+                });
+              }
+              if (paths.length == 2) return http.Response('', 503);
+              return _json({'queued': true});
+            }),
+          );
+      await expectLater(restart().upload(files, conversationId: 'abc'),
+          throwsA(isA<BrainbaseOfflineSyncException>().having((e) => e.statusCode, 'status', 503)));
+      expect(await restart().upload(files.take(count).toList(), conversationId: 'abc'), 'old');
+      expect(paths, [
+        for (var i = 0; i < 2; i++) ...['/v1/transcript-sessions/old', '/v1/upload-sessions/old/finalize'],
+      ]);
+    });
+  }
+
+  for (final count in [4, 3]) {
+    test('finalizes $count good recordings before a zero-byte WAL', () async {
+      final directory = await Directory.systemTemp.createTemp('mixed_wal_');
+      addTearDown(() => directory.delete(recursive: true));
+      final files = [
+        for (var i = 0; i <= count; i++)
+          await _writePcmWal(directory, timestampMilliseconds: 1700000000000 - i * 60000),
+      ];
+      await files.last.writeAsBytes([]);
+      final completed = <String>[];
+      var finalized = 0;
+      final sync = BrainbaseOfflineSync(
+        baseUrl: 'https://ingest.test',
+        token: 'fixture',
+        journalDirectory: directory,
+        client: MockClient((request) async {
+          final path = request.url.path;
+          if (path == '/v1/upload-sessions') return _json({'sessionId': 'mixed'});
+          if (path.endsWith('/presign')) return _json({'putUrl': 'https://r2.test/chunk'});
+          if (request.method == 'PUT') return http.Response('', 200);
+          if (path.endsWith('/complete')) {
+            completed.add(path);
+            return _json({'ok': true});
+          }
+          if (path.endsWith('/finalize')) {
+            finalized++;
+            return _json({'queued': true});
+          }
+          throw StateError('unexpected request');
+        }),
+      );
+      expect(await sync.upload(files), 'mixed');
+      expect(completed, [for (var i = 0; i < count; i++) '/v1/upload-sessions/mixed/chunks/$i/complete']);
+      expect(finalized, 1);
+      expect(await files.last.length(), 0);
+    });
+  }
+
   test('creates a session with recording metadata and uploads a WAV chunk', () async {
     final directory = await Directory.systemTemp.createTemp('brainbase_offline_sync_');
     addTearDown(() => directory.delete(recursive: true));

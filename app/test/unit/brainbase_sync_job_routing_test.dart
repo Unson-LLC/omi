@@ -9,7 +9,8 @@ class _UploadClient implements BrainbaseOfflineSync {
   final BrainbaseOfflineSyncException? error;
 
   @override
-  Future<String> upload(List<File> files, {BrainbaseOfflineUploadProgress? onProgress, String? conversationId}) async {
+  Future<String> upload(List<File> files,
+      {WalRejectionHandler? onRejected, BrainbaseOfflineUploadProgress? onProgress, String? conversationId}) async {
     if (error != null) throw error!;
     return 'session-1';
   }
@@ -27,6 +28,17 @@ void main() {
       brainbaseClient: _UploadClient(),
     );
     expect(result.jobId, jobId);
+  });
+
+  test('upload error retains the operation and cause type without request details', () async {
+    final client = _UploadClient(
+        error: BrainbaseOfflineSyncException('upload audio chunk failed',
+            cause: const HttpException('Bearer secret https://example.test/?signature=secret')));
+    await expectLater(
+      uploadLocalFilesV2([File('audio_omi_opus_16000_1_fs160_1700000000.bin')], brainbaseClient: client),
+      throwsA(isA<SyncUploadHttpException>()
+          .having((error) => error.message, 'safe diagnostic', 'Cloudflare upload audio chunk failed (HttpException)')),
+    );
   });
 
   test('Cloudflare capacity retry delay reaches the existing upload gate', () async {

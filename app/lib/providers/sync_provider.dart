@@ -834,6 +834,9 @@ class SyncProvider extends ChangeNotifier implements IWalServiceListener, IWalSy
   String _formatSyncError(dynamic error, Wal? wal) {
     var baseMessage = error.toString().replaceAll('Exception: ', '');
 
+    // Cloudflare already supplied a sanitized operation and cause. The
+    // generic mappings below would hide it behind a device timeout.
+    if (baseMessage.contains('Cloudflare ')) return baseMessage;
     if (baseMessage.toLowerCase().contains('timeout')) {
       baseMessage = 'Device did not respond';
     } else if (baseMessage.toLowerCase().contains('could not be processed')) {
