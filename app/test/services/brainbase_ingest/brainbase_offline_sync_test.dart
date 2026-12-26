@@ -8,6 +8,44 @@ import 'package:http/testing.dart';
 import 'package:omi/services/brainbase_ingest/brainbase_offline_sync.dart';
 
 void main() {
+  for (final count in [4, 3]) {
+    test('finalizes $count good recordings before a zero-byte WAL', () async {
+      final directory = await Directory.systemTemp.createTemp('mixed_wal_');
+      addTearDown(() => directory.delete(recursive: true));
+      final files = [
+        for (var i = 0; i <= count; i++)
+          await _writePcmWal(directory, timestampMilliseconds: 1700000000000 - i * 60000),
+      ];
+      await files.last.writeAsBytes([]);
+      final completed = <String>[];
+      var finalized = 0;
+      final sync = BrainbaseOfflineSync(
+        baseUrl: 'https://ingest.test',
+        token: 'fixture',
+        journalDirectory: directory,
+        client: MockClient((request) async {
+          final path = request.url.path;
+          if (path == '/v1/upload-sessions') return _json({'sessionId': 'mixed'});
+          if (path.endsWith('/presign')) return _json({'putUrl': 'https://r2.test/chunk'});
+          if (request.method == 'PUT') return http.Response('', 200);
+          if (path.endsWith('/complete')) {
+            completed.add(path);
+            return _json({'ok': true});
+          }
+          if (path.endsWith('/finalize')) {
+            finalized++;
+            return _json({'queued': true});
+          }
+          throw StateError('unexpected request');
+        }),
+      );
+      expect(await sync.upload(files), 'mixed');
+      expect(completed, [for (var i = 0; i < count; i++) '/v1/upload-sessions/mixed/chunks/$i/complete']);
+      expect(finalized, 1);
+      expect(await files.last.length(), 0);
+    });
+  }
+
   test('creates a session with recording metadata and uploads a WAV chunk', () async {
     final directory = await Directory.systemTemp.createTemp('brainbase_offline_sync_');
     addTearDown(() => directory.delete(recursive: true));
