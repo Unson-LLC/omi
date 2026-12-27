@@ -13,6 +13,7 @@
 #include <zephyr/sys/atomic.h>
 
 #include "lib/core/settings.h"
+#include "t5838_aad.h"
 
 #ifdef CONFIG_OMI_ENABLE_T5838_AAD
 #include <zephyr/devicetree.h>
@@ -21,7 +22,6 @@
 
 #include "sd_card.h"
 #include "storage.h"
-#include "t5838_aad.h"
 #include "transport.h"
 #endif
 
@@ -60,6 +60,9 @@ static atomic_t mic_stop_req = ATOMIC_INIT(0);
 #define MAX_FRAMES (MAX_SAMPLE_RATE / 10)
 static int16_t mono_buffer[MAX_FRAMES];
 
+/* PDM clock settle after the mic rail is (re)powered or AAD wake. */
+#define AAD_PDM_SETTLE_MS 20
+
 #ifdef CONFIG_OMI_ENABLE_T5838_AAD
 /*
  * Hardware AAD (T5838): during silence the mic is clocked into AAD sleep
@@ -77,7 +80,6 @@ static K_THREAD_STACK_DEFINE(aad_stack, AAD_THREAD_STACK_SIZE);
 static struct k_thread aad_thread_data;
 static bool aad_thread_started; /* aad_thread_data is a live thread */
 static K_SEM_DEFINE(aad_sem, 0, 1);
-#define AAD_PDM_SETTLE_MS 20
 
 static atomic_t aad_wake_pending = ATOMIC_INIT(0); /* WAKE edge seen by ISR */
 static atomic_t aad_woke = ATOMIC_INIT(0);         /* tell mic ctx it just woke */
@@ -194,8 +196,9 @@ int mic_start()
         return -ENODEV;
     }
 
-#ifdef CONFIG_OMI_ENABLE_T5838_AAD
-    /* Power the mic 1.8V rail (and level-shifter VCCA) before starting the PDM. */
+    /* Power the mic 1.8V rail (and level-shifter VCCA) before starting the PDM.
+     * This is independent of CONFIG_OMI_ENABLE_T5838_AAD: the board DTS has no
+     * gpio-hog/boot-on for PDM_EN, so without this the mic captures silence. */
     ret = t5838_aad_init();
     if (ret) {
         /* The T5838 init powers the 1.8V mic rail (and level-shifter VCCA). If it
@@ -206,7 +209,6 @@ int mic_start()
         LOG_ERR("t5838 AAD init failed (%d): mic rail unpowered", ret);
         return ret;
     }
-#endif
 
     struct pcm_stream_cfg stream = {
         .pcm_width = SAMPLE_BIT_WIDTH,
@@ -519,19 +521,18 @@ void mic_off()
         k_thread_abort(&aad_thread_data);
         aad_thread_started = false;
     }
-    t5838_aad_power(false);
 #endif
+    /* Cut the mic rail (and level shifter) regardless of AAD support. */
+    t5838_aad_power(false);
 }
 
 void mic_on()
 {
     if (!mic_running) {
-#ifdef CONFIG_OMI_ENABLE_T5838_AAD
         /* Restore the mic/level-shifter rail in case a prior mic_off() cut it,
          * so capture works again after an off/on cycle. */
         t5838_aad_power(true);
         k_msleep(AAD_PDM_SETTLE_MS);
-#endif
         int ret = dmic_trigger(dmic_dev, DMIC_TRIGGER_START);
         if (ret < 0) {
             LOG_ERR("START trigger failed: %d", ret);

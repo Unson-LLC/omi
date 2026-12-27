@@ -19,10 +19,9 @@ file(GLOB app_sources
     src/imu.c
 )
 
-if(CONFIG_OMI_ENABLE_T5838_AAD)
-    # Hardware AAD is integrated into mic.c; t5838_aad.c is the low-level driver.
-    list(APPEND app_sources src/t5838_aad.c)
-endif()
+# t5838_aad.c also owns PDM_EN/THSEL init (mic power rail), so it is always built;
+# only the AAD sleep/wake logic in mic.c is gated by CONFIG_OMI_ENABLE_T5838_AAD.
+list(APPEND app_sources src/t5838_aad.c)
 file(GLOB core_sources
     src/lib/core/config.h
     src/lib/core/codec.c
